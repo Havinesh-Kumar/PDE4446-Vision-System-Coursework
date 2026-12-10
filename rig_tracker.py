@@ -199,7 +199,6 @@ def main():
     ap.add_argument("--no-ui", action="store_true", help="headless (batch replay)")
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--tag", default="run", help="log file name prefix")
-    ap.add_argument("--yolo", action="store_true", help="YOLO12 fallback detector")
     args = ap.parse_args()
 
     p = RigParams.load()
@@ -229,7 +228,7 @@ def main():
         setattr(p, k, v)
 
     mode = MODES[ord(str(args.mode))]
-    det = TwoBallTracker(mode, yolo=args.yolo)
+    det = TwoBallTracker(mode)
     point = Pointing(p)
     point.use_kalman = not args.no_kalman
     if not isinstance(rig, MockRig):
