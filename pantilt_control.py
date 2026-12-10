@@ -58,6 +58,9 @@ class RigParams:
     ff_gain: float = 1.0      # feed-forward of the aim point's velocity (0 = off)
     deadband: float = 0.03    # fraction of the frame: smaller errors are left alone
     # Real rig (2026-12-01): 2.5 units/s (~210 deg/s pan) overshot; 1.0 still felt too fast.
+    # 2026-12-09: the 0.5 limit was hit in 42% of the frames with a large error (run log),
+    # so rig_config.json now uses 0.8 with kp 4 and lighter smoothing (synthetic replay:
+    # median error 0.151 -> 0.076 of the frame on a slow figure-8).
     max_rate: float = 0.5     # command units per second (top speed; 0.5 = ~42 deg/s pan)
     max_accel: float = 2.0    # command units per second^2: moves ramp up/down smoothly
     # timing (also used by the servo model)
@@ -70,6 +73,9 @@ class RigParams:
     kf_accel_px: float = 2500.0
     gate_sigma: float = 6.0   # detections further than this many std devs are outliers
     gate_frames: float = 2    # ...unless this many arrive in a row (the ball really moved)
+    coast_s: float = 0.0      # gaps up to this long: keep following the prediction
+                              # (0 = stop at the last measured aim). Synthetic tests: helped
+                              # the soccer ball a little, but lost a fast ping pong ball - off.
     # smoothing
     smooth_s: float = 0.10    # low-pass on the command speed (s); 0 = off
     ff_smooth_s: float = 0.12  # low-pass on the feed-forward velocity (s)
@@ -354,11 +360,18 @@ class Pointing:
                 aim = est + vel * p.lead_s
                 self.last_aim = aim
             elif status == "predicted":
-                # No detection this frame: show the Kalman prediction, but steer at the last
-                # MEASURED aim with no feed-forward. Driving the rig on extrapolation alone
-                # made it move fast with nothing in view (measured on the real rig).
                 est = self.kf.position()
-                aim = self.last_aim
+                if p.coast_s > 0 and self.kf.missed_s <= p.coast_s:
+                    # A short gap (blur, a finger): keep following the Kalman prediction, so
+                    # the rig doesn't stop dead while a fast ball keeps going and escapes
+                    # the frame. The velocity fades out over the gap.
+                    vel = self.kf.velocity() * max(0.0, 1.0 - self.kf.missed_s / p.coast_s)
+                    aim = est + vel * p.lead_s
+                else:
+                    # Longer: steer at the last MEASURED aim with no feed-forward. Driving the
+                    # rig on extrapolation alone made it move fast with nothing in view
+                    # (measured on the real rig).
+                    aim = self.last_aim
         else:
             status = "measured" if z is not None else "lost"
             est = aim = z

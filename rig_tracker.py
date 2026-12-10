@@ -3,7 +3,8 @@ rig_tracker.py - pan-tilt tracker: camera -> detection -> world Kalman -> PID ->
 
 Detection comes from two_ball_tracker.py (ping pong ball, soccer ball, sticky note).
 
-  python rig_tracker.py --rig serial --source 1             # real rig (port found automatically)
+  python rig_tracker.py                                     # real rig if plugged in, else virtual
+  python rig_tracker.py --rig serial                        # real rig (port and camera found automatically)
   python rig_tracker.py --rig virtual                         # webcam + simulated pan-tilt
   python rig_tracker.py --rig virtual --source recordings/x.mp4   # replay a recording
   python rig_tracker.py --rig mock --source x.mp4 --no-ui     # batch replay: log + plots only
@@ -21,7 +22,9 @@ Keys   1 ping pong   2 soccer   3 sticky note   4 all (rig aims at the midpoint 
        click an object = calibrate its colour (as in two_ball_tracker)   o  orange mask
        m  "Tracked mask" window on/off (on at start): grey = colour threshold, colour =
           the pixels of the object the rig is following
-       r  start/stop recording raw video (for replay)    s  snapshot     q / Esc  quit
+       r  start/stop recording the rig camera: recordings/rec_<time>_raw.mp4 (plain, for
+          replay), _overlay.mp4 (as shown on screen) and _mask.mp4 (tracked mask)
+       s  snapshot     q / Esc  quit
 
 Every run writes rig_logs/<tag>_<time>.csv, a _summary.json (centring error, FPS,
 detection rate, link quality) and a _plot.png of error and commands over time.
@@ -29,7 +32,21 @@ detection rate, link quality) and a _plot.png of error and commands over time.
 
 import argparse
 import os
+import sys
 import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)        # find the project modules even when started from elsewhere
+
+_NEEDED = ("two_ball_tracker.py", "pantilt_control.py", "pantilt_link.py", "rig_telemetry.py")
+_missing = [f for f in _NEEDED if not os.path.isfile(os.path.join(HERE, f))]
+if _missing:
+    raise SystemExit(
+        f"Missing next to rig_tracker.py: {', '.join(_missing)}\n"
+        f"  (looked in {HERE})\n"
+        "All the project files must be in one folder. If you opened rig_tracker.py from inside\n"
+        "the zip, Windows extracted only that one file: right-click the zip > Extract All,\n"
+        "then open the extracted Ball_tracker FOLDER in VS Code (File > Open Folder).")
 
 import cv2
 import numpy as np
@@ -38,8 +55,6 @@ from pantilt_control import Pointing, RigParams
 from pantilt_link import MockRig, SerialRig, VirtualRig
 from rig_telemetry import RunLogger, StripChart
 from two_ball_tracker import COLOURS, MODES, NAMES, TwoBallTracker, fit, open_source
-
-HERE = os.path.dirname(os.path.abspath(__file__))
 WIN, RIG_WIN, MASK_WIN = "Pan-Tilt Tracker", "Rig tuning", "Tracked mask"
 
 # slider name -> (RigParams field, slider units per field unit, slider max)
@@ -74,19 +89,14 @@ def read_rig_sliders(p, skip):
 
 def tracked_mask_view(det, state, view, targets):
     """
-    Mask of the object(s) being tracked, for the "Tracked mask" window.
-      dark grey  every pixel that passed the colour threshold (what the detector sees)
-      colour     the pixels of each tracked object (its track's mask)
-      outline    bright = the rig is aiming at it this frame, dim = predicted / not used
+    Binary mask of the object(s) being tracked, for the "Tracked mask" window.
+      white      the pixels of each tracked object (solid: holes filled, stray bits removed)
+      outline    object colour; bright = the rig is aiming at it this frame, dim = predicted
+    The raw colour threshold (everything that passed the colour test, hand included) is a
+    separate window: key o.
     """
     h, w = view.shape[:2]
     out = np.zeros((h, w, 3), np.uint8)
-    for label in det.mode:                       # raw colour threshold (soccer has none)
-        detector = {"pingpong": det.pingpong, "note": det.note}.get(label)
-        raw = getattr(detector, "mask", None)
-        if raw is not None:
-            raw = cv2.resize(raw, (w, h), interpolation=cv2.INTER_NEAREST)
-            out[raw > 0] = (70, 70, 70)
     aimed = {lab for lab in targets}
     th = max(1, round(w / 640))
     lines = []
@@ -94,7 +104,7 @@ def tracked_mask_view(det, state, view, targets):
         if label not in det.mode:
             continue
         st = state.get(label, {})
-        out[m > 0] = COLOURS[label]
+        out[m > 0] = (255, 255, 255)
         lit = label in aimed
         col = COLOURS[label] if lit else tuple(c // 2 for c in COLOURS[label])
         x, y, r = int(st["x"]), int(st["y"]), int(st["r"])
@@ -185,12 +195,14 @@ def draw_rig_overlay(img, info, chart, link, p):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Pan-tilt tracker (ping pong, soccer, sticky note)")
-    ap.add_argument("--source", default="1", help="webcam index or video file")
-    ap.add_argument("--rig", default="virtual", choices=["serial", "virtual", "mock"])
+    ap = argparse.ArgumentParser(description="Pan-tilt tracker (ping pong ball, soccer, sticky note)")
+    ap.add_argument("--source", default="rig",
+                    help="rig (find the Logitech C270 automatically), webcam index or video file")
+    ap.add_argument("--rig", default="auto", choices=["auto", "serial", "virtual", "mock"],
+                    help="auto (default): the real rig if its Arduino is plugged in, else virtual")
     ap.add_argument("--port", default="auto", help="serial port (default: find the Arduino)")
     ap.add_argument("--mode", type=int, default=1, choices=[1, 2, 3, 4],
-                    help="1 ping pong, 2 soccer, 3 sticky note, 4 all")
+                    help="1 ping pong ball, 2 soccer, 3 sticky note, 4 all")
     ap.add_argument("--rate", type=float, default=30.0, help="commands per second (20-50)")
     ap.add_argument("--invert-pan", action="store_true", help="flip pan direction")
     ap.add_argument("--invert-tilt", action="store_true", help="flip tilt direction")
@@ -200,6 +212,17 @@ def main():
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--tag", default="run", help="log file name prefix")
     args = ap.parse_args()
+
+    if args.rig == "auto":
+        from serial.tools import list_ports
+        from pantilt_link import ARDUINO_VIDS
+        found = any(q.vid in ARDUINO_VIDS or "arduino" in (q.description or "").lower()
+                    for q in list_ports.comports())
+        args.rig = "serial" if found else "virtual"
+        print("Pan-tilt rig " + ("found: using the real rig." if found else
+              "(Arduino) not found: using the virtual rig on a webcam."))
+    if args.source == "rig" and args.rig != "serial":
+        args.source = "0"            # no real rig: any webcam will do
 
     p = RigParams.load()
     if args.invert_pan:
@@ -237,11 +260,11 @@ def main():
     log = RunLogger(args.tag, meta={"rig": args.rig, "source": args.source,
                                     "mode": mode_name(mode)})
 
-    cap = open_source(args.source)
+    cap = open_source(args.source, fallback=(args.rig != "serial"))   # real rig: its own camera only
     if not cap.isOpened():
         rig.close()
         raise SystemExit(f"Could not open source {args.source}")
-    is_file = not args.source.isdigit()
+    is_file = not (args.source.isdigit() or args.source == "rig")
     file_dt = 1.0 / (cap.get(cv2.CAP_PROP_FPS) or 30.0)
 
     ui = not args.no_ui
@@ -252,9 +275,10 @@ def main():
             mx / view_scale["s"], my / view_scale["s"]) if ev == cv2.EVENT_LBUTTONDOWN else None)
         print(__doc__.split("Every run")[0])
 
-    sliders = det_sliders = show_raw_orange = False
+    sliders = det_sliders = show_raw_colour = False
     show_mask = True                # "Tracked mask" window (key m)
     writer, prev_t, fps, frame_i = None, time.perf_counter(), 0.0, 0
+    rec = {}                        # key r: 'overlay' and 'mask' video writers (raw = writer)
     last_targets = ()
     sim_t = 0.0                     # stream time: sum of dt (= video time when replaying)
     try:
@@ -326,7 +350,15 @@ def main():
             shown = fit(img)
             view_scale["s"] = shown.shape[1] / img.shape[1]
             cv2.imshow(WIN, shown)
-            if show_raw_orange:
+            if writer is not None:      # recording: what the rig camera sees, as shown on screen
+                mask_img = tracked_mask_view(det, state, view, targets)
+                for name, picture in (("overlay", img), ("mask", mask_img)):
+                    if name not in rec:
+                        ph, pw = picture.shape[:2]
+                        rec[name] = cv2.VideoWriter(rec_base + f"_{name}.mp4", cv2.VideoWriter_fourcc(*"mp4v"),
+                                                    max(fps, 15.0), (pw, ph))
+                    rec[name].write(picture)
+            if show_raw_colour:
                 cv2.imshow("Orange threshold", fit(det.pingpong.mask, 480, 360))
             if show_mask:
                 cv2.imshow(MASK_WIN, fit(tracked_mask_view(det, state, view, targets), 480, 360))
@@ -364,8 +396,8 @@ def main():
                 if not show_mask:
                     cv2.destroyWindow(MASK_WIN)
             elif key == ord("o"):
-                show_raw_orange = not show_raw_orange
-                if not show_raw_orange:
+                show_raw_colour = not show_raw_colour
+                if not show_raw_colour:
                     cv2.destroyWindow("Orange threshold")
             elif key == ord("t"):
                 sliders = not sliders
@@ -395,18 +427,23 @@ def main():
             elif key == ord("r"):
                 if writer is None:
                     os.makedirs(os.path.join(HERE, "recordings"), exist_ok=True)
-                    path = os.path.join(HERE, "recordings", f"rec_{time.strftime('%Y%m%d_%H%M%S')}.mp4")
+                    rec_base = os.path.join(HERE, "recordings", f"rec_{time.strftime('%Y%m%d_%H%M%S')}")
                     fh, fw = frame.shape[:2]
-                    writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"),
+                    writer = cv2.VideoWriter(rec_base + "_raw.mp4", cv2.VideoWriter_fourcc(*"mp4v"),
                                              max(fps, 15.0), (fw, fh))
-                    print("Recording", path)
+                    print("Recording from the rig camera ->", rec_base + "_raw / _overlay / _mask.mp4")
                 else:
                     writer.release()
                     writer = None
-                    print("Recording stopped")
+                    for v in rec.values():
+                        v.release()
+                    rec.clear()
+                    print("Recording stopped:", rec_base + "_*.mp4")
     finally:
         if writer is not None:
             writer.release()
+        for v in rec.values():
+            v.release()
         cap.release()
         link = rig.stats()
         if isinstance(rig, MockRig):
