@@ -1,8 +1,8 @@
 {
-  "hue_lo": 0,
+  "hue_lo": 13,
   "hue_hi": 30,
-  "sat_min": 65,
-  "val_min": 160,
+  "sat_min": 78,
+  "val_min": 130,
   "hot_hue_extra": 8,
   "min_fill": 60,
   "min_contrast": 30,

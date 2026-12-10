@@ -1,11 +1,11 @@
 """
 two_ball_tracker.py - classical OpenCV detector + Kalman tracker for three objects.
 
-  Object 1 = orange ping pong ball
-  Object 2 = mini soccer ball (black/white panels)
-  Object 3 = pink square sticky note (non-spherical object)
+  Object 1 = ping pong ball (Object A)
+  Object 2 = mini soccer stress ball, black/white panels (Object B)
+  Object 3 = pink square sticky note, the non-spherical object (Object C)
 
-Only OpenCV and NumPy are needed (Ultralytics only with --yolo).
+Only OpenCV and NumPy are needed (no deep learning / YOLO).
 
 First run: calibrate on your camera
   Hold an object in view and LEFT-CLICK on it. The tracker measures it as your camera
@@ -14,7 +14,7 @@ First run: calibrate on your camera
   it calibrates the object under the cursor (orange = ping pong, pink = sticky note).
 
 Keys
-  1 / 2 / 3   track ping pong / soccer / sticky note
+  1 / 2 / 3   track ping pong ball / soccer / sticky note
   4           track all three                      click   calibrate (see above)
   d           debug: rejected candidates + reason  t       tuning sliders
   m           mask windows                         v       raw detection vs Kalman circle
@@ -26,12 +26,11 @@ Usage
   python two_ball_tracker.py --source 1                # another webcam
   python two_ball_tracker.py --source clip.mp4         # recorded video (replay test)
   python two_ball_tracker.py --source photo.jpg --save out   # one image -> out_*.png
-  python two_ball_tracker.py --yolo                    # add YOLO12 "sports ball" fallback
 
 Pipeline (each frame, on a copy scaled to 640 px wide)
   Ping pong  HSV threshold (+ the over-exposed side) -> opening/closing -> contours ->
              circle (robust RANSAC refit if a finger breaks it) -> checks: fill,
-             circularity, no orange around it, strongly saturated, crisp round edge
+             circularity, no ball colour around it, saturated, crisp round edge
   Soccer     candidate circles (Hough outline, round neutral-colour blobs; if none pass,
              clusters of dark pentagon-like panels) -> checks on the disc's own pixels:
              light/dark contrast, neutral white, dark share, convex panels -> snap to the
@@ -48,8 +47,8 @@ Why these methods (and not the others from the module list)
     its round outline and pentagon panels are what make it unique.
   * ORB: a small, repetitive, low-texture ball gives few distinctive keypoints.
   * Haar cascades: need thousands of labelled images and only give boxes, no mask.
-  * YOLO12 (COCO): one "sports ball" class for both balls and ~40-80 ms/frame on a CPU,
-    so it is only an optional fallback here (--yolo).
+  * YOLO (COCO): one "sports ball" class for both balls, ~40-80 ms/frame on a CPU and a
+    black box - not used: the classical pipeline is faster and every step is explainable.
 """
 
 import argparse
@@ -66,7 +65,7 @@ SETTINGS_FILE = os.path.join(HERE, "ball_settings.json")
 PROC_WIDTH = 640                     # detection runs on a copy this wide (speed)
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 
-NAMES = {"pingpong": "ping pong", "soccer": "soccer", "note": "sticky note"}
+NAMES = {"pingpong": "ping pong ball", "soccer": "soccer", "note": "sticky note"}
 COLOURS = {"pingpong": (0, 140, 255), "soccer": (255, 200, 0), "note": (180, 60, 255)}  # BGR
 MODES = {ord("1"): ("pingpong",), ord("2"): ("soccer",), ord("3"): ("note",),
          ord("4"): ("pingpong", "soccer", "note")}
@@ -78,14 +77,17 @@ MODES = {ord("1"): ("pingpong",), ord("2"): ("soccer",), ord("3"): ("note",),
 @dataclass
 class Settings:
     # --- ping pong colour (OpenCV hue 0-179); clicking the ball sets these ---
-    # Measured on the rig camera (HSV tuner, 2026-12-09): the ball shows up very bright
-    # but washed out, so brightness is the main cue and saturation is only moderate.
-    hue_lo: int = 0               # if hue_lo > hue_hi the range wraps through red
-    hue_hi: int = 30              # orange is ~5-25; 114 also let in yellow/green/cyan
-    sat_min: int = 65
-    val_min: int = 160            # 221 lost the ball once it left the brightest light
+    # Measured on the Logitech C270 rig camera (2026-12-10 recording):
+    #   ball  hue 14-23, sat 82-120, val 160-226 (lit and shaded side)
+    #   skin  hue  8-13, sat 44-86,  val 70-157  (palm and fingers holding it)
+    # Hue 0-30 / sat 65 let most of the hand in: ball + hand merged into one non-round blob
+    # and circles landed on the palm. Hue >= 13 and sat >= 78 keep the hand out.
+    hue_lo: int = 13              # skin sits at hue 8-13
+    hue_hi: int = 30
+    sat_min: int = 78             # skin reaches ~86 only in the darkest creases (hue 8-11)
+    val_min: int = 130
     hot_hue_extra: int = 8        # the over-exposed side of the ball turns yellowish
-    min_fill: float = 0.60        # orange share of the fitted circle
+    min_fill: float = 0.60        # ball-coloured share of the fitted circle
     # --- soccer ball; clicking the ball sets these ---
     min_contrast: int = 70        # grey-level gap between white and black panels
     white_sat: int = 45           # white panels must be less saturated than this
@@ -145,6 +147,19 @@ def disc_mask(shape, x, y, r):
     m = np.zeros(shape[:2], np.uint8)
     cv2.circle(m, (int(round(x)), int(round(y))), max(int(round(r)), 1), 255, -1)
     return m
+
+
+def solid_object(mask):
+    """
+    Largest connected part of a binary mask with its holes filled - the object as one solid
+    region. (A ball's specular highlight has no colour, so it leaves a hole in the colour
+    mask; a stray patch of similar colour next to the object is dropped.)
+    """
+    contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    out = np.zeros_like(mask)
+    if contours:
+        cv2.drawContours(out, [max(contours, key=cv2.contourArea)], -1, 255, cv2.FILLED)
+    return out
 
 
 def ellipse_kernel(size):
@@ -232,7 +247,7 @@ class PingPongDetector:
     HOT_VAL_MIN = 200         # 'over-exposed' = at least this bright
     SHADE = 0.65              # shaded pixels down to this x val_min count if they touch the ball
     ROUND = 0.8               # fill and circularity both above this = a clean round blob
-    MAX_SPILL = 0.4           # max orange share in the ring just outside the ball
+    MAX_SPILL = 0.4           # max ball-colour share in the ring just outside the ball
     SAT_MARGIN = 20           # the ball is at least this much above sat_min (skin isn't) ...
     BRIGHT = 200              # ... unless it is this bright (a washed-out ball under lights)
     MIN_EDGE = 0.2            # share of the outline seen as an edge in the saturation image
@@ -240,14 +255,14 @@ class PingPongDetector:
 
     def __init__(self, settings):
         self.S = settings
-        self.mask = None      # last orange mask (the soccer detector uses it too)
+        self.mask = None      # last ball-colour mask (the soccer detector uses it too)
         self.rejected = []    # (x, y, r, reason) for the debug view
 
     def make_mask(self, hsv):
         """
-        Orange pixels, plus the over-exposed (yellowish, very bright) side and the shaded
-        (darker) underside of the ball - but only where they touch real orange, so a
-        separate yellow or dim orange object never counts on its own.
+        Ball-coloured pixels, plus the over-exposed (very bright, washed-out) side and the
+        shaded (darker) underside of the ball - but only where they touch the clear ball
+        colour, so a separate pale or dim object never counts on its own.
         """
         S = self.S
         hot_hi = min(S.hue_hi + S.hot_hue_extra, 179)
@@ -288,7 +303,7 @@ class PingPongDetector:
 
     def _saturated_cores(self, contour, hsv):
         """
-        Under warm light, skin (and wood) turns orange enough to pass the colour test, so a
+        Under warm light, skin (and wood) can come close enough to pass the colour test, so a
         ball held in the fingers merges with the hand into one blob. The ball is much more
         saturated (~200+) than skin (~60-130): split the blob's saturation with Otsu and
         return the strongly saturated part(s) as (contour, mask) pairs.
@@ -335,10 +350,10 @@ class PingPongDetector:
         ring = cv2.subtract(disc_mask(region.shape, x, y, max(1.3 * r, r + 6)),
                             disc_mask(region.shape, x, y, max(1.12 * r, r + 3)))
         spill = (mask[ring > 0] > 0).mean() if ring.any() else 1.0
-        if spill > self.MAX_SPILL:               # orange sleeve, wall, box...
+        if spill > self.MAX_SPILL:               # same-colour sleeve, wall, box...
             return x, y, r, f"spill {spill:.2f}"
 
-        # skin and wood are only just orange AND dim; a washed-out ball is still very bright
+        # skin and wood are only weakly coloured AND dim; a washed-out ball is still bright
         sat = float(np.median(hsv[..., 1][region > 0]))
         val = float(np.median(hsv[..., 2][region > 0]))
         if sat < self.S.sat_min + self.SAT_MARGIN and val < self.BRIGHT:
@@ -352,13 +367,20 @@ class PingPongDetector:
         return Ball("pingpong", x, y, r, score)
 
     def calibrate(self, hsv, x, y):
-        """Learn the ball's colour from a 15x15 patch around the click."""
-        p = hsv[max(int(y) - 7, 0):int(y) + 8, max(int(x) - 7, 0):int(x) + 8].reshape(-1, 3)
-        hue = float(np.median(p[:, 0]))
+        """
+        Learn the ball's colour from a 21x21 patch around the click. The hue range is the
+        patch's own spread (+4), not a fixed +-9: on the rig camera the ball (hue 14-23) and
+        the skin holding it (8-13) are only a few hue steps apart. The over-exposed highlight
+        is left out of the statistics (it has almost no colour).
+        """
+        p = hsv[max(int(y) - 10, 0):int(y) + 11, max(int(x) - 10, 0):int(x) + 11].reshape(-1, 3)
+        coloured = p[p[:, 1] > 40]
+        p = coloured if len(coloured) > 30 else p
+        lo, hi = np.percentile(p[:, 0], [5, 95])
         S = self.S
-        S.hue_lo, S.hue_hi = int(max(hue - 9, 0)), int(min(hue + 9, 179))
-        S.sat_min = int(np.clip(0.6 * np.percentile(p[:, 1], 10), 50, 200))
-        S.val_min = int(np.clip(0.5 * np.percentile(p[:, 2], 10), 40, 200))
+        S.hue_lo, S.hue_hi = int(max(lo - 4, 0)), int(min(hi + 4, 179))
+        S.sat_min = int(np.clip(0.75 * np.percentile(p[:, 1], 10), 60, 200))
+        S.val_min = int(np.clip(0.6 * np.percentile(p[:, 2], 10), 60, 200))
         print(f"Ping pong calibrated: hue {S.hue_lo}-{S.hue_hi}, sat >= {S.sat_min}, "
               f"val >= {S.val_min}   (press w to save)")
 
@@ -390,21 +412,40 @@ class SoccerDetector:
     MIN_SOLIDITY = 0.85       # panels are convex; hair, hands, shelves are ragged
     MIN_PANELS = 2            # ...or one clean pentagon (ball seen close up):
     CLEAN_PANEL = dict(share=0.05, solidity=0.92, corners=(4, 7))
-    MAX_ORANGE = 0.25         # a disc this orange is the ping pong ball
+    MAX_ORANGE = 0.25         # a disc this much orange is the ping pong ball
     RADIUS_TRIES = (0.9, 1.0, 1.12)    # proposal radii are often a little off
+    BIG_TRIES = (1.35, 1.7)            # ...and much too small for a ball close to the camera
+    CORE = 0.62               # core check: judge inside this share of the radius only
+    CORE_EXTRA_CONTRAST = 15  # the core check needs this much more contrast
+    CORE_PENALTY = 0.9        # and its score counts a little less
+    MIN_SHADING = 20          # grey-level spread of the white panels: a sphere is shaded
+    FALLBACK_EDGE = 0.5       # outline share needed by panel-cluster proposals
     SOURCE_BONUS = {"outline": 0.10, "body": 0.05, "panels": 0.05, "cluster": 0.0}
 
     def __init__(self, settings):
         self.S = settings
         self.rejected = []
 
-    def detect(self, gray, hsv, orange):
+    def detect(self, gray, hsv, orange_mask, roi=None):
+        """
+        All soccer balls in the image, best first. roi = (x0, y0, x1, y1): search only that
+        window (around the tracked ball - several times faster than the whole frame);
+        results are still in whole-image pixels.
+        """
         self.max_r = int(self.MAX_RADIUS * min(gray.shape))
         self.rejected = []
+        x0 = y0 = 0
+        if roi is not None:
+            x0, y0, x1, y1 = roi
+            gray, hsv, orange_mask = gray[y0:y1, x0:x1], hsv[y0:y1, x0:x1], orange_mask[y0:y1, x0:x1]
         cands = self._outline_proposals(gray) + self._body_proposals(hsv)
-        balls = self._check_all(cands, gray, hsv, orange)
+        balls = self._check_all(cands, gray, hsv, orange_mask)
         if not balls:                             # fallback, only when needed
-            balls = self._check_all(self._panel_proposals(gray, hsv), gray, hsv, orange)
+            balls = self._check_all(self._panel_proposals(gray, hsv), gray, hsv, orange_mask)
+        if roi is not None:
+            for b in balls:
+                b.x, b.y = b.x + x0, b.y + y0
+            self.rejected = [(x + x0, y + y0, r, why) for x, y, r, why in self.rejected]
         return balls
 
     # ---- proposals ----------------------------------------------------------
@@ -494,10 +535,10 @@ class SoccerDetector:
         return [g for g in groups.values() if len(g) <= 7]
 
     # ---- verification -------------------------------------------------------
-    def _check_all(self, cands, gray, hsv, orange):
+    def _check_all(self, cands, gray, hsv, orange_mask):
         balls = []
         for x, y, r, source in cands:
-            result = self._check(x, y, r, source, gray, hsv, orange)
+            result = self._check(x, y, r, source, gray, hsv, orange_mask)
             if isinstance(result, Ball):
                 balls.append(result)
             else:
@@ -505,32 +546,66 @@ class SoccerDetector:
         # several proposals on one ball: prefer the most precise source
         return keep_best(balls, rank=lambda b: b.score + self.SOURCE_BONUS[b.source])[:3]
 
-    def _check(self, x, y, r, source, gray, hsv, orange):
+    def _check(self, x, y, r, source, gray, hsv, orange_mask):
         """One proposal -> a Ball, or (x, y, r, reason)."""
-        if (orange[disc_mask(gray.shape, x, y, r) > 0] > 0).mean() > self.MAX_ORANGE:
-            return x, y, r, "orange"
-        best, reason = None, None
+        if (orange_mask[disc_mask(gray.shape, x, y, r) > 0] > 0).mean() > self.MAX_ORANGE:
+            return x, y, r, "orange colour"
+        # The nominal radius first: if it fails for a reason a different radius can't fix
+        # (colour, flat surface, far too little contrast), stop here - this is most of the
+        # proposals in a cluttered room, and skipping their retries roughly halves the time.
+        first = self.verify(x, y, r, gray, hsv)
+        if isinstance(first, str):
+            word = first.split()[0]
+            hopeless = word in ("white", "flat", "off", "too") or \
+                (word == "contrast" and float(first.split()[1]) < 0.7 * self.S.min_contrast)
+            if hopeless:
+                return x, y, r, first
+        best, reason = (None, first) if isinstance(first, str) else ((first, 1.0), None)
         for k in self.RADIUS_TRIES:
+            if k == 1.0:
+                continue
             score = self.verify(x, y, r * k, gray, hsv)
             if isinstance(score, str):
                 reason = reason or score
             elif best is None or score + 0.1 * k > best[0] + 0.1 * best[1]:
                 best = (score, k)       # a smaller disc always looks 'cleaner': favour size
+        if best is None and reason.startswith("panel "):
+            # One dark region too big for a panel: the proposal radius is too small (a ball
+            # close to the camera shows one huge front pentagon). Try larger discs.
+            for k in self.BIG_TRIES:
+                score = self.verify(x, y, r * k, gray, hsv)
+                if not isinstance(score, str) and (best is None or score > best[0]):
+                    best = (score, k)
+        if best is None and reason.split()[0] in ("panel", "panels", "dark"):
+            # Fingers or hair overlapping the rim make ragged dark regions at the edge of
+            # the disc. The ball's centre is usually still clean: judge only the core, with
+            # a stricter contrast bar so that random textures don't pass as easily.
+            for k in self.RADIUS_TRIES:
+                score = self.verify(x, y, r * k, gray, hsv, inner=self.CORE, strict=True)
+                if not isinstance(score, str) and (best is None or score > best[0]):
+                    best = (score * self.CORE_PENALTY, k)
         if best is None:
             return x, y, r, reason
         # snap to the ball's real edge, then check the snapped circle again
         x, y, r, edge = outline_support(gray, x, y, r * best[1])
-        if edge < self.S.min_edge:
+        # panel-cluster proposals have no outline evidence of their own: demand a clear one
+        need = self.S.min_edge if source in ("outline", "body") else max(self.S.min_edge, self.FALLBACK_EDGE)
+        if edge < need:
             return x, y, r, f"outline {edge:.2f}"
+        if r > self.max_r:
+            return x, y, r, "too big"
         score = self.verify(x, y, r, gray, hsv)
         if isinstance(score, str):
-            return x, y, r, score
+            core = self.verify(x, y, r, gray, hsv, inner=self.CORE, strict=True)
+            if isinstance(core, str):
+                return x, y, r, score
+            score = core * self.CORE_PENALTY        # rim occluded, core clearly a ball
         return Ball("soccer", x, y, r, score, source)
 
-    def measure(self, x, y, r, gray, hsv):
+    def measure(self, x, y, r, gray, hsv, inner=None):
         """Otsu light/dark split of the disc and its statistics, or a reason string."""
         h, w = gray.shape
-        ri = int(self.INNER * r)
+        ri = int((inner or self.INNER) * r)
         if ri < 6:
             return "too small"
         x0, y0 = max(int(x) - ri, 0), max(int(y) - ri, 0)
@@ -553,19 +628,26 @@ class SoccerDetector:
                 corners = len(cv2.approxPolyDP(c, 0.04 * cv2.arcLength(c, True), True))
                 panels.append((share, cv2.contourArea(c) / hull if hull else 0.0, corners))
         return {"contrast": float(g[light].mean() - g[dark].mean()),
+                "shading": float(g[light].std()),          # a lit sphere is never flat
                 "dark": dark.sum() / n,
                 "white_sat": float(np.median(hsv[y0:y1, x0:x1, 1][light])),
                 "panels": panels}
 
-    def verify(self, x, y, r, gray, hsv):
-        """Score 0..1 if the disc looks like the soccer ball, else a short reason string."""
-        m = self.measure(x, y, r, gray, hsv)
+    def verify(self, x, y, r, gray, hsv, inner=None, strict=False):
+        """
+        Score 0..1 if the disc looks like the soccer ball, else a short reason string.
+        inner/strict: judge only the central part of the disc (rim hidden by fingers), and
+        then demand more light/dark contrast to make up for the smaller sample.
+        """
+        m = self.measure(x, y, r, gray, hsv, inner)
         if isinstance(m, str):
             return m
-        if m["contrast"] < self.S.min_contrast:
+        if m["contrast"] < self.S.min_contrast + (self.CORE_EXTRA_CONTRAST if strict else 0):
             return f"contrast {m['contrast']:.0f}"
         if m["white_sat"] > self.S.white_sat:
             return f"white sat {m['white_sat']:.0f}"
+        if m["shading"] < self.MIN_SHADING:
+            return f"flat {m['shading']:.0f}"             # wall, door, shirt: evenly lit
         if not self.DARK_SHARE[0] <= m["dark"] <= self.DARK_SHARE[1]:
             return f"dark {m['dark']:.2f}"
 
@@ -622,7 +704,8 @@ class StickyNoteDetector:
     """
     MIN_SIDE = 10             # px; smaller blobs are noise
     MAX_ASPECT = 1.8          # longest / shortest side (allows a fair tilt)
-    MIN_SOLIDITY = 0.90       # blob area / convex hull area
+    MIN_SOLIDITY = 0.82       # blob area / convex hull area (0.90 rejected a note held by
+                              # its bottom edge: the fingers' notches gave 0.89)
     CORNERS = (4, 6)          # polygon corners after simplification (a corner may be bent)
     PALE_SAT_MIN = 25         # brightly lit pink: saturation drops to ~60-80 ...
     PALE_VAL_MIN = 200        # ... on very bright pixels
@@ -677,19 +760,22 @@ class StickyNoteDetector:
         area = cv2.contourArea(contour)
         if area < self.MIN_SIDE ** 2:
             return None
-        (x, y), (w, h), angle = cv2.minAreaRect(contour)
+        # The fingers holding the note bite notches into one edge, so the outline is judged
+        # on the convex hull (the note's full shape) and the bites only limit solidity.
+        hull = cv2.convexHull(contour)
+        hull_area = max(cv2.contourArea(hull), 1)
+        (x, y), (w, h), angle = cv2.minAreaRect(hull)
         r = 0.5 * np.hypot(w, h)                  # circle through the corners (for tracking)
         short, long_ = min(w, h), max(w, h)
         if short < self.MIN_SIDE:
             return x, y, r, "too thin"
-        fill = area / (w * h)
+        fill = hull_area / (w * h)
         if fill < self.S.note_min_fill:
             return x, y, r, f"fill {fill:.2f}"
         aspect = long_ / short
         if aspect > self.MAX_ASPECT:
             return x, y, r, f"aspect {aspect:.1f}"
-        hull = cv2.convexHull(contour)
-        solidity = area / max(cv2.contourArea(hull), 1)
+        solidity = area / hull_area
         if solidity < self.MIN_SOLIDITY:
             return x, y, r, f"solidity {solidity:.2f}"
         corners = len(cv2.approxPolyDP(hull, 0.04 * cv2.arcLength(hull, True), True))
@@ -711,36 +797,23 @@ class StickyNoteDetector:
 
 
 # =========================================================================== #
-#  Optional YOLO12 fallback (COCO class 32 "sports ball")
-# =========================================================================== #
-class YoloFallback:
-    def __init__(self, weights="yolo12n.pt", conf=0.25):
-        from ultralytics import YOLO          # only needed with --yolo
-        print(f"Loading {weights} (Ultralytics downloads it on first use) ...")
-        self.model, self.conf = YOLO(weights), conf
-
-    def detect(self, bgr, orange):
-        """Boxes -> balls, labelled by colour (mostly orange = ping pong, else soccer)."""
-        res = self.model.predict(bgr, classes=[32], conf=self.conf, imgsz=640, verbose=False)[0]
-        out = {}
-        for (x0, y0, x1, y1), c in zip(res.boxes.xyxy.cpu().numpy(), res.boxes.conf.cpu().numpy()):
-            x, y, r = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0 + y1 - y0) / 4
-            label = "pingpong" if (orange[int(y0):int(y1), int(x0):int(x1)] > 0).mean() > 0.3 else "soccer"
-            out.setdefault(label, []).append(Ball(label, x, y, r, 0.8 * float(c)))
-        return out
-
-
-# =========================================================================== #
 #  Kalman track: constant velocity, real time step
 # =========================================================================== #
 class KalmanTrack:
     """
     State [x, y, vx, vy] in px and px/s. A track is shown only after CONFIRM_HITS detections
-    in a row (a one-frame false detection never flashes) and coasts on its prediction for up
-    to MAX_MISSED frames.
+    in a row (a one-frame false detection never flashes).
+
+    With no detection it coasts on its prediction for at most MAX_COAST_S seconds. While it
+    coasts, its velocity decays (time constant COAST_TAU_S) and it is held inside the image.
+    Without those two limits the prediction kept going at the last measured speed - mostly
+    the camera's own turning, not the ball - and ran far outside the frame (seen in the
+    2026-12-09 rig recording: (2063,1162) in a 1280x720 frame). The real ball, when it came
+    back, was then too far from the prediction to be accepted, and the track was lost.
     """
     CONFIRM_HITS = 3
-    MAX_MISSED = 10
+    MAX_COAST_S = 0.35        # longest gap bridged on prediction alone
+    COAST_TAU_S = 0.12        # coasting velocity decays with this time constant
 
     def __init__(self):
         self.reset()
@@ -749,6 +822,7 @@ class KalmanTrack:
         self.kf = None
         self.r = 0.0
         self.hits = self.missed = 0
+        self.missed_s = 0.0
         self.confirmed = False
         self.trail = []
 
@@ -767,8 +841,19 @@ class KalmanTrack:
         self.kf.errorCovPost = np.diag([noise_px ** 2] * 2 + [500.0 ** 2] * 2).astype(np.float32)
         self.r = ball.r
 
-    def step(self, ball, dt, noise_px, accel):
-        """Returns 'DETECTED', 'PREDICTED', 'TENTATIVE' or 'LOST'."""
+    def relocate(self, ball, noise_px=6.0):
+        """
+        Re-acquire: jump straight to a detection far from the prediction (the object moved
+        while unseen). Feeding such a jump to the filter as a normal measurement would
+        create a huge false velocity; restarting keeps the track confirmed instead.
+        """
+        self._start(ball, noise_px)
+
+    def step(self, ball, dt, noise_px, accel, bounds=None):
+        """
+        One frame. ball = this frame's detection or None; bounds = (w, h) of the image.
+        Returns 'DETECTED', 'PREDICTED', 'TENTATIVE' or 'LOST'.
+        """
         if self.kf is None:
             if ball is None:
                 return "LOST"
@@ -786,19 +871,33 @@ class KalmanTrack:
                 self.kf.correct(np.array([[ball.x], [ball.y]], np.float32))
                 # radius changes slowly; a sudden jump (bad fit, occlusion) is trusted less
                 self.r += (0.15 if abs(ball.r - self.r) < 0.2 * self.r else 0.05) * (ball.r - self.r)
+            else:
+                self._coast(dt, bounds)
 
         if ball is None:
             self.missed, self.hits = self.missed + 1, 0
-            if not self.confirmed or self.missed > self.MAX_MISSED:
+            self.missed_s += dt
+            if not self.confirmed or self.missed_s > self.MAX_COAST_S:
                 self.reset()
                 return "LOST"
         else:
-            self.missed, self.hits = 0, self.hits + 1
+            self.missed, self.missed_s, self.hits = 0, 0.0, self.hits + 1
             self.confirmed |= self.hits >= self.CONFIRM_HITS
         if not self.confirmed:
             return "TENTATIVE"
         self.trail = (self.trail + [self.xy])[-30:]
         return "DETECTED" if ball is not None else "PREDICTED"
+
+    def _coast(self, dt, bounds):
+        """No detection: slow the predicted motion down and keep it inside the image."""
+        s = self.kf.statePost.copy()
+        s[2:4] *= np.float32(np.exp(-dt / self.COAST_TAU_S))
+        if bounds is not None:
+            for i, limit in ((0, bounds[0]), (1, bounds[1])):
+                if not 0.0 <= s[i, 0] <= limit:
+                    s[i, 0] = min(max(s[i, 0], 0.0), limit)
+                    s[i + 2, 0] = 0.0                 # stopped at the edge of the image
+        self.kf.statePost = s
 
 
 # =========================================================================== #
@@ -807,16 +906,20 @@ class KalmanTrack:
 class TwoBallTracker:
     """Despite the (kept) name it tracks all three objects; see MODES."""
     TUNE_WIN = "Tuning"
+    REACQUIRE_MISSES = 2      # after this many missed frames a far detection may take over
+    REACQUIRE_SCORE = 0.6     # ...if it scores at least this (a fresh track needs nothing)
+    JUMP_SCORE = 0.8          # a far detection with no misses must score this (as before)
+    FULL_SEARCH_EVERY = 10    # soccer: whole-frame search at least every N frames
 
-    def __init__(self, mode=("pingpong", "soccer", "note"), yolo=False):
+    def __init__(self, mode=("pingpong", "soccer", "note")):
         self.S = Settings.load()
         self.pingpong = PingPongDetector(self.S)
         self.soccer = SoccerDetector(self.S)
         self.note = StickyNoteDetector(self.S)
         self.detectors = {"pingpong": self.pingpong, "soccer": self.soccer, "note": self.note}
-        self.yolo = YoloFallback() if yolo else None
         self.tracks = {label: KalmanTrack() for label in NAMES}
         self.boxes = {}       # label -> last (w, h, angle) seen, for drawing the note
+        self.frame_i = 0
         self.mode = tuple(mode)
         self.state = {}       # label -> {"status", and when visible "x", "y", "r", ...}
         self.raw = {}         # label -> the detection used this frame (or None)
@@ -842,20 +945,16 @@ class TwoBallTracker:
                            interpolation=cv2.INTER_AREA) if self.scale > 1 else frame
         self.hsv = cv2.cvtColor(cv2.GaussianBlur(small, (5, 5), 0), cv2.COLOR_BGR2HSV)
         self.gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        self.frame_i += 1
 
         found = {}
-        pp = self.pingpong.detect(self.hsv)     # always run: soccer needs the orange mask
+        pp = self.pingpong.detect(self.hsv)     # always run: soccer needs its colour mask
         if "pingpong" in self.mode:
             found["pingpong"] = pp
         if "soccer" in self.mode:
-            found["soccer"] = self.soccer.detect(self.gray, self.hsv, self.pingpong.mask)
+            found["soccer"] = self._detect_soccer(dt)
         if "note" in self.mode:
             found["note"] = self.note.detect(self.hsv)
-        missing = [k for k in self.mode if not found.get(k)]
-        if self.yolo is not None and missing:
-            for label, balls in self.yolo.detect(small, self.pingpong.mask).items():
-                if label in missing:          # (YOLO only knows balls, not notes)
-                    found[label] = balls
 
         self.state, self.raw = {}, {}
         for label in self.mode:
@@ -864,21 +963,54 @@ class TwoBallTracker:
             self.state[label] = self._update_track(label, ball, dt)
         return self.state
 
+    def _detect_soccer(self, dt):
+        """
+        While the ball is being tracked, search a window around its prediction first
+        (soccer is the slowest detector: ~30-40 ms on the whole frame, a few ms in the
+        window); the whole frame only if that finds nothing, and every FULL_SEARCH_EVERY
+        frames anyway so a better candidate elsewhere is never missed for long.
+        """
+        args = (self.gray, self.hsv, self.pingpong.mask)
+        track = self.tracks["soccer"]
+        if track.confirmed and track.missed == 0 and self.frame_i % self.FULL_SEARCH_EVERY:
+            px, py = track.predict_xy(dt)
+            m = max(3.0 * track.r, 60.0)
+            hh, ww = self.gray.shape
+            roi = (max(int(px - m), 0), max(int(py - m), 0), min(int(px + m), ww), min(int(py + m), hh))
+            if roi[2] - roi[0] > 24 and roi[3] - roi[1] > 24:
+                balls = self.soccer.detect(*args, roi=roi)
+                if balls:
+                    return balls
+        return self.soccer.detect(*args)
+
     def _choose(self, label, balls, dt):
-        """The candidate nearest the track's prediction wins; far jumps need a high score."""
+        """
+        The candidate nearest the track's prediction wins. A candidate far from it is
+        taken only if it is very convincing - or, once the track has been coasting for a
+        few frames, if it is a decent detection: the object moved while it could not be
+        seen, so the track jumps to it (relocate) instead of waiting to die and then
+        needing 3 new hits before the rig follows again.
+        """
         track = self.tracks[label]
         if not balls or track.kf is None:
             return balls[0] if balls else None
         px, py = track.predict_xy(dt)
-        gate = max(3.0 * track.r, 40.0)
+        gate = max(3.0 * track.r, 40.0) * (1.0 + 0.5 * min(track.missed, 4))  # grows while unseen
         near = [b for b in balls if np.hypot(b.x - px, b.y - py) < gate]
         if near:
             return min(near, key=lambda b: np.hypot(b.x - px, b.y - py) / gate - b.score)
-        return balls[0] if balls[0].score > 0.8 else None
+        best = balls[0]
+        if best.score > self.JUMP_SCORE or (track.missed >= self.REACQUIRE_MISSES
+                                            and best.score >= self.REACQUIRE_SCORE):
+            track.relocate(best, max(self.S.kalman_noise_px, 1))
+            return best
+        return None
 
     def _update_track(self, label, ball, dt):
         track = self.tracks[label]
-        status = track.step(ball, dt, max(self.S.kalman_noise_px, 1), max(self.S.kalman_accel, 1) * 100.0)
+        bounds = self.gray.shape[1], self.gray.shape[0]
+        status = track.step(ball, dt, max(self.S.kalman_noise_px, 1),
+                            max(self.S.kalman_accel, 1) * 100.0, bounds)
         if ball is not None and ball.box is not None:
             self.boxes[label] = ball.box
         st = {"status": status}
@@ -913,6 +1045,7 @@ class TwoBallTracker:
                 sat, val = self.hsv[..., 1], self.hsv[..., 2]
                 ball_px = (((sat <= 2 * self.S.white_sat) | (val < 90)) * 255).astype(np.uint8)
                 m = cv2.morphologyEx(cv2.bitwise_and(disc, ball_px), cv2.MORPH_CLOSE, ellipse_kernel(5), iterations=2)
+            m = solid_object(m)       # the object itself: largest part, highlight holes filled
             big = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
             out[label] = (cv2.GaussianBlur(big, (5, 5), 0) > 127).astype(np.uint8) * 255
         return out
@@ -1059,15 +1192,13 @@ def fit(img, max_w=960, max_h=720):
     return cv2.resize(img, (int(w * s), int(h * s)), interpolation=cv2.INTER_AREA) if s < 1 else img
 
 
-def open_source(src):
+def _open_camera(index):
     """
-    Webcam index or file. On Windows Media Foundation is tried first: on the rig camera at
-    1280x720 it gives 30 FPS, DirectShow only 10 FPS.
+    One webcam index, or None. On Windows Media Foundation is tried first: on the rig camera
+    at 1280x720 it gives 30 FPS, DirectShow only 10 FPS.
     """
-    if not src.isdigit():
-        return cv2.VideoCapture(src)
     for api in ([cv2.CAP_MSMF, cv2.CAP_DSHOW] if os.name == "nt" else [cv2.CAP_ANY]):
-        cap = cv2.VideoCapture(int(src), api)
+        cap = cv2.VideoCapture(index, api)
         if not cap.isOpened():
             continue
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
@@ -1077,7 +1208,89 @@ def open_source(src):
         if cap.read()[0]:
             return cap
         cap.release()
-    return cv2.VideoCapture(int(src))
+    return None
+
+
+def find_rig_camera(max_index=4, tries=3):
+    """
+    The rig's Logitech C270 as an OPEN capture, or None. Camera numbers change with plug
+    order, and Windows' two camera systems (Media Foundation, DirectShow) can number the
+    same cameras differently - so the camera is identified and then KEPT open on the same
+    backend, never reopened by number (reopening by number showed the laptop camera
+    while the rig moved). Identified by what it can do: the C270 tops out at 1280x720,
+    the laptop's webcam gives 1920x1080, and the IR camera gives no colour.
+    """
+    api = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+    for attempt in range(tries):
+        for index in range(max_index):
+            cap = cv2.VideoCapture(index, api)
+            if not cap.isOpened():
+                continue
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+            ok, f = cap.read()
+            if not ok or f.ndim < 3:
+                cap.release()
+                continue
+            colour = float(np.abs(f[..., 0].astype(int) - f[..., 2].astype(int)).mean())
+            is_rig = f.shape[1] <= 1280 and colour > 0.5      # IR camera: exactly 0 (grey)
+            print(f"  camera {index}: max {f.shape[1]}x{f.shape[0]}, colour {colour:.1f}"
+                  f"{'  <- rig camera' if is_rig else ''}")
+            if not is_rig:
+                cap.release()
+                continue
+            # 640x480: DirectShow gives the C270 ~24 FPS there, but only ~10 FPS at 1280x720
+            # (measured 2026-12-10, MJPG did not help). Detection runs on a 640-wide copy
+            # anyway, so no detail is lost - and the lower latency is what keeps the rig stable.
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            cap.set(cv2.CAP_PROP_FPS, 30)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if cap.read()[0]:
+                return cap
+            cap.release()
+        if attempt + 1 < tries:
+            print("  rig camera not seen yet - retrying ...")
+            time.sleep(2.0)
+    return None
+
+
+def open_source(src, max_index=4, fallback=True):
+    """
+    Webcam index or video file. If the requested webcam is not there (e.g. index 1 = the
+    rig's USB camera, but the laptop is not plugged into the rig), the other indices are
+    tried and the first working camera is used, with a message saying which.
+    """
+    if src == "rig":
+        print("Looking for the rig camera (Logitech C270)...")
+        cap = find_rig_camera(max_index)
+        if cap is None:
+            print("Rig camera (Logi C270) not found. Windows does not see it: check its USB\n"
+                  "cable / hub (Device Manager > Cameras should list 'Logi C270 HD WebCam').")
+            return cv2.VideoCapture()            # not opened: the caller reports the error
+        w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        print(f"Using the rig camera ({w}x{h}).")
+        return cap
+    if not src.isdigit():
+        return cv2.VideoCapture(src)
+    cap = _open_camera(int(src))
+    if cap is not None:
+        w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        print(f"Using camera {src} ({w}x{h}).")
+        return cap
+    if not fallback:
+        print(f"Camera {src} not found. Is the rig's USB camera plugged in? "
+              f"(Not falling back to another camera: it would not be the one on the rig.)")
+        return cv2.VideoCapture(int(src))      # not opened: the caller reports the error
+    for index in range(max_index):
+        if index != int(src):
+            cap = _open_camera(index)
+            if cap is not None:
+                print(f"Camera {src} not found - using camera {index} instead "
+                      f"(pass --source {index} to choose it directly).")
+                return cap
+    print(f"No camera found (tried {src} and 0-{max_index - 1}). Is a webcam connected?")
+    return cv2.VideoCapture(int(src))          # not opened: the caller reports the error
 
 
 def run_image(app, path, save):
@@ -1207,16 +1420,15 @@ def run_stream(app, src):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Ping pong ball + soccer ball + sticky note tracker")
+    ap = argparse.ArgumentParser(description="Ping pong + soccer ball + sticky note tracker")
     ap.add_argument("--source", default="0", help="webcam index, video file or image")
     ap.add_argument("--mode", type=int, default=4, choices=[1, 2, 3, 4],
-                    help="1 ping pong, 2 soccer, 3 sticky note, 4 all (switch live with keys 1-4)")
-    ap.add_argument("--yolo", action="store_true", help="YOLO12n COCO 'sports ball' fallback")
+                    help="1 ping pong ball, 2 soccer, 3 sticky note, 4 all (switch live with keys 1-4)")
     ap.add_argument("--debug", action="store_true", help="show rejected candidates")
     ap.add_argument("--save", help="(images) save <prefix>_annotated.png / _mask.png")
     args = ap.parse_args()
 
-    app = TwoBallTracker(MODES[ord(str(args.mode))], yolo=args.yolo)
+    app = TwoBallTracker(MODES[ord(str(args.mode))])
     app.debug = args.debug
     if os.path.splitext(args.source)[1].lower() in IMAGE_EXT:
         run_image(app, args.source, args.save)
