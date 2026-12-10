@@ -1,0 +1,50 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Real rig - ping pong ball (mode 1)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/rig_tracker.py",
+      "args": ["--rig", "serial", "--source", "rig", "--mode", "1"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Real rig - soccer ball (mode 2)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/rig_tracker.py",
+      "args": ["--rig", "serial", "--source", "rig", "--mode", "2"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Real rig - sticky note (mode 3)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/rig_tracker.py",
+      "args": ["--rig", "serial", "--source", "rig", "--mode", "3"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Webcam + virtual rig (no hardware)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/rig_tracker.py",
+      "args": ["--rig", "virtual", "--source", "0", "--mode", "1"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Detector only (webcam 0)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/two_ball_tracker.py",
+      "args": ["--source", "0"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    }
+  ]
+}

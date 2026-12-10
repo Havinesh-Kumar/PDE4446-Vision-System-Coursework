@@ -1,16 +1,16 @@
 {
-  "kx": -1.42,
-  "ky": -1.53,
+  "kx": -1.7,
+  "ky": -1.6,
   "kp": 2.5,
   "ki": 0.2,
   "kd": 0.05,
-  "ff_gain": 1.0,
+  "ff_gain": 0.7,
   "deadband": 0.015,
-  "max_rate": 0.5,
-  "max_accel": 2.0,
+  "max_rate": 0.7,
+  "max_accel": 4.0,
   "lead_s": 0.12,
-  "cam_delay_s": 0.06,
-  "servo_tau": 0.08,
+  "cam_delay_s": 0.16,
+  "servo_tau": 0.11,
   "servo_speed": 2.5,
   "kf_meas_px": 6.0,
   "kf_accel_px": 2500.0,
@@ -19,6 +19,7 @@
   "home_tilt": -0.5,
   "gate_sigma": 6.0,
   "gate_frames": 2.0,
-  "smooth_s": 0.1,
-  "ff_smooth_s": 0.12
+  "smooth_s": 0.05,
+  "ff_smooth_s": 0.06,
+  "coast_s": 0.0
 }
