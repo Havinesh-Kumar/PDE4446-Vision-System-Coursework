@@ -1,0 +1,13 @@
+{
+  "hue_lo": 0,
+  "hue_hi": 30,
+  "sat_min": 65,
+  "val_min": 160,
+  "hot_hue_extra": 8,
+  "min_fill": 60,
+  "min_contrast": 30,
+  "white_sat": 83,
+  "min_edge": 40,
+  "kalman_noise_px": 6,
+  "kalman_accel": 20
+}

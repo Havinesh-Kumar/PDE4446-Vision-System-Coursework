@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+
+# Run outputs (large / per-run): keep selected plots in docs/ instead
+rig_logs/
+recordings/
+rigsnap_*.png
+
+# Editor
+.vscode/settings.json
