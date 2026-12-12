@@ -21,6 +21,9 @@ Everything runs in real time (about 24 FPS) on a laptop CPU, using Python, OpenC
 - [How I approached it](#how-i-approached-it)
 - [Techniques used and why](#techniques-used-and-why)
 - [Tracking and rig control](#tracking-and-rig-control)
+- [Effect of lighting conditions](#effect-of-lighting-conditions)
+- [Results](#results)
+- [Limitations and future work](#limitations-and-future-work)
 
 ---
 
@@ -206,3 +209,39 @@ Erosion and dilation are not used on their own: they are applied in pairs (openi
 
 The controller was tuned from the measured step response. Using the real delay instead of the first guess reduced the median centring error from 0.21 to 0.07 of the frame (see [results](docs/results/README.md)).
 
+## Effect of lighting conditions
+
+Lighting was the biggest cause of detection problems. These are the effects I saw and how the system handles them:
+
+| Lighting effect | What happens | How it is handled |
+|---|---|---|
+| **Warm or yellow light** | Skin turns orange enough to pass the ping pong colour test, so the hand merges with the ball | Tighter hue and saturation range measured on the rig camera; Otsu on saturation splits the ball from the hand |
+| **Bright light / over-exposure** | The lit side of the ball turns yellowish and pale; the pink note loses saturation | Very bright, slightly yellower pixels count as ball, and pale pink counts as note, but only where they touch clearly coloured pixels |
+| **Shadows** | The underside of the ball gets darker | Darker pixels of the same hue are accepted if they are connected to the ball |
+| **Changing brightness** | White soccer panels can look anywhere from very bright to mid-grey | Otsu threshold computed per candidate, so there is no fixed brightness value |
+| **Camera auto-exposure and white balance** | Colours shift when the scene changes | Click calibration in the current lighting, saved with `w` |
+| **Dim light** | More noise and more motion blur (longer exposure) | Gaussian blur and opening reduce noise; the Kalman filter bridges blurred frames |
+| **Bright window behind the object** | The object becomes a dark silhouette and loses its colour | Not handled: avoid backlighting |
+
+**Best conditions:** even, bright indoor light from in front of or above the object, with no strong light source behind it.
+
+## Results
+
+From the final recorded session on the real rig (about 24 FPS):
+
+| Object | Detected | Median centring error |
+|---|---|---|
+| Ping pong ball | 99% of frames | 0.14 of frame |
+| Soccer ball | 84% of frames | 0.15 of frame |
+| Pink sticky note | 90% of frames | 0.13 of frame |
+
+Serial link: 100% of commands acknowledged, about 4 ms round trip.
+
+The full test log (16 test runs), the step-response measurements and plots are in **[docs/results](docs/results/README.md)**.
+
+## Limitations and future work
+
+- **Fast motion** blurs the image, so the detection drops for a few frames. A faster shutter or a higher frame rate camera would help.
+- **Gear backlash** in the pan axis makes small corrections less precise.
+- **Lighting**: strong backlighting and big lighting changes still need recalibration. Automatic white balance correction could reduce this.
+- **Several objects at once**: mode 4 only aims at the midpoint of the objects it sees. It was only tried briefly in early tests; the demo selects one object at a time with keys 1-3.
