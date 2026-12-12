@@ -9,10 +9,19 @@ It tracks three objects:
 
 Everything runs in real time (about 24 FPS) on a laptop CPU, using Python, OpenCV and NumPy.
 
+## Demo video
+
+[![Demo video](https://img.youtube.com/vi/xjDai5oywzQ/hqdefault.jpg)](https://youtu.be/xjDai5oywzQ)
+
+**Watch on YouTube: https://youtu.be/xjDai5oywzQ**
+
+The video covers the overview of the solution, the methods used for each object, and the system running on the pan-tilt rig.
+
 ---
 
 ## Contents
 
+- [Screenshots](#screenshots)
 - [Hardware](#hardware)
 - [Repository structure](#repository-structure)
 - [Installation](#installation)
@@ -24,6 +33,28 @@ Everything runs in real time (about 24 FPS) on a laptop CPU, using Python, OpenC
 - [Effect of lighting conditions](#effect-of-lighting-conditions)
 - [Results](#results)
 - [Limitations and future work](#limitations-and-future-work)
+
+---
+
+## Screenshots
+
+Frames from the demo video, taken during the final test session on the real rig. Each one shows the same moment from three views:
+
+- **left, tracker screen**: the detected object (coloured outline), the image centre (white cross) and the green arrow showing where the rig is aiming. The small window is the tracked mask: the object's pixels after the morphological clean-up. At the bottom are the rig status, the commands sent, the serial link quality and a live graph of pan (orange), tilt (blue) and centring error (white).
+- **top right, third-person view**: the pan-tilt rig turning to follow the object.
+- **bottom right, rig camera (raw)**: the unprocessed image from the camera on the rig.
+
+**Ping pong ball**: colour segmentation and circle fit
+
+![Ping pong ball being tracked](docs/images/ping_pong_ball.jpg)
+
+**Soccer ball**: circle with the black and white panel pattern
+
+![Soccer ball being tracked](docs/images/soccer_ball.jpg)
+
+**Pink sticky note**: the rotated rectangle follows the note as it turns
+
+![Pink sticky note being tracked](docs/images/sticky_note.jpg)
 
 ---
 
