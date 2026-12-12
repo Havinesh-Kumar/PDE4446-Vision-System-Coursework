@@ -28,6 +28,7 @@ HOME = (0.0, -0.3)
 
 
 def main():
+    """Step each axis of the rig and measure image shift, dead time and rise time from the camera."""
     ap = argparse.ArgumentParser(description="Rig step-response test")
     ap.add_argument("--camera", default="rig", help="'rig' (find the C270) or a camera index")
     ap.add_argument("--port", default="auto")
@@ -44,6 +45,7 @@ def main():
     rig = SerialRig(args.port, rate_hz=30, start=HOME)
 
     def gray():
+        """Next camera frame as a float32 grey image (for phase correlation)."""
         ok, f = cap.read()
         if not ok:
             raise SystemExit("Camera stopped")

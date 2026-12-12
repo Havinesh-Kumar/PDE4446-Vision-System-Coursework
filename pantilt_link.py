@@ -64,6 +64,7 @@ class SerialRig:
     """
 
     def __init__(self, port="auto", rate_hz=30.0, ack_timeout=0.1, start=(0.0, 0.0)):
+        """Open the port in a background thread. rate_hz is capped at 50; start is the first command sent."""
         self.port = find_port() if port in (None, "", "auto") else port
         self.period = 1.0 / max(1.0, min(rate_hz, 50.0))     # firmware: 20-50 Hz is ideal
         self.ack_timeout = ack_timeout
@@ -78,6 +79,7 @@ class SerialRig:
         self._thread.start()
 
     def _open(self):
+        """Open the serial port at 115200 baud and wait for the board to restart."""
         import serial
         self._ser = serial.Serial(self.port, 115200, timeout=self.ack_timeout,
                                   write_timeout=0.2)
@@ -87,10 +89,12 @@ class SerialRig:
         self.st["last_error"] = ""
 
     def command(self, pan, tilt):
+        """Set the newest target (clamped to -1..1). The thread sends it at the next tick; older ones are dropped."""
         with self._lock:
             self._cmd = (clamp(pan), clamp(tilt))
 
     def _run(self):
+        """Serial thread: send the latest command at a fixed rate, wait for OK, reconnect after errors."""
         import serial
         next_t = time.perf_counter()
         while not self._stop.is_set():
@@ -132,9 +136,11 @@ class SerialRig:
                 next_t = time.perf_counter()        # fell behind: don't burst to catch up
 
     def stats(self):
+        """Copy of the link statistics (sent, OK, timeouts, round-trip time, errors)."""
         return dict(self.st)
 
     def close(self):
+        """Stop the thread and close the port."""
         self._stop.set()
         self._thread.join(timeout=1.0)
         if self._ser is not None:
@@ -145,7 +151,9 @@ class SerialRig:
 #  Mock rig: records and plots commands
 # --------------------------------------------------------------------------- #
 class MockRig:
+    """Rig without hardware: records every (rate-limited) command so it can be plotted and checked."""
     def __init__(self, rate_hz=30.0):
+        """Mock rig sending at rate_hz (same rate limit as the real link)."""
         self.period = 1.0 / rate_hz
         self.t0 = time.perf_counter()
         self._last_sent = -1e9
@@ -154,6 +162,7 @@ class MockRig:
                    "rtt_ms": 0.0, "last_error": "", "reconnects": 0}
 
     def command(self, pan, tilt, t=None):
+        """Record a command if the rate limit allows; t is stream time for fast replays."""
         t = (time.perf_counter() - self.t0) if t is None else t
         if t - self._last_sent >= self.period * 0.999:      # same rate limit as the real rig
             self._last_sent = t
@@ -162,6 +171,7 @@ class MockRig:
             self.st["ok"] += 1
 
     def stats(self):
+        """Copy of the (simulated) link statistics."""
         return dict(self.st)
 
     def plot(self, path):
@@ -187,6 +197,7 @@ class MockRig:
         return path
 
     def close(self):
+        """Nothing to release for the mock rig."""
         pass
 
 
@@ -208,6 +219,7 @@ class VirtualRig(MockRig):
 
     def __init__(self, rate_hz=30.0, view_frac=0.5, k=(1.42, 1.53), tau=0.08,
                  max_speed=2.5, cmd_delay=0.02, cam_delay=0.05):
+        """Virtual rig: k = image shift per command unit, tau / max_speed = servo dynamics, delays in s."""
         super().__init__(rate_hz)
         self.st["mode"] = "virtual"
         self.view_frac, self.k = view_frac, k
@@ -221,6 +233,7 @@ class VirtualRig(MockRig):
         self.view_rect = (0, 0, 0, 0)
 
     def command(self, pan, tilt, t=None):
+        """Queue a rate-limited command; it reaches the simulated servos after cmd_delay."""
         before = self.st["sent"]
         super().command(pan, tilt, self.t)
         if self.st["sent"] != before:                # rate-limited like the real link

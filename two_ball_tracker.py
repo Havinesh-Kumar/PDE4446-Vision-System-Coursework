@@ -76,6 +76,7 @@ MODES = {ord("1"): ("pingpong",), ord("2"): ("soccer",), ord("3"): ("note",),
 # =========================================================================== #
 @dataclass
 class Settings:
+    """All detection thresholds; loaded from and saved to ball_settings.json, changed by clicks and sliders."""
     # --- ping pong colour (OpenCV hue 0-179); clicking the ball sets these ---
     # Measured on the Logitech C270 rig camera (2026-12-10 recording):
     #   ball  hue 14-23, sat 82-120, val 160-226 (lit and shaded side)
@@ -105,6 +106,7 @@ class Settings:
 
     @classmethod
     def load(cls):
+        """Load ball_settings.json over the defaults; unknown keys are ignored."""
         s = cls()
         if os.path.exists(SETTINGS_FILE):
             with open(SETTINGS_FILE) as f:
@@ -117,6 +119,7 @@ class Settings:
         return s
 
     def save(self):
+        """Save the current thresholds to ball_settings.json (key 'w')."""
         with open(SETTINGS_FILE, "w") as f:
             json.dump(asdict(self), f, indent=2)
 
@@ -144,6 +147,7 @@ class Ball:
 
 
 def disc_mask(shape, x, y, r):
+    """Filled circle mask of the given shape (used to measure how much of a circle a blob covers)."""
     m = np.zeros(shape[:2], np.uint8)
     cv2.circle(m, (int(round(x)), int(round(y))), max(int(round(r)), 1), 255, -1)
     return m
@@ -163,6 +167,7 @@ def solid_object(mask):
 
 
 def ellipse_kernel(size):
+    """Elliptical structuring element: keeps round outlines round in opening and closing."""
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
 
 
@@ -254,6 +259,7 @@ class PingPongDetector:
     SPLIT_MIN_GAP = 40        # saturation gap (ball vs. hand) needed to split a merged blob
 
     def __init__(self, settings):
+        """Ping pong detector using the shared settings."""
         self.S = settings
         self.mask = None      # last ball-colour mask (the soccer detector uses it too)
         self.rejected = []    # (x, y, r, reason) for the debug view
@@ -285,6 +291,7 @@ class PingPongDetector:
         return cv2.morphologyEx(m, cv2.MORPH_CLOSE, k, iterations=2)  # fill highlight holes
 
     def detect(self, hsv):
+        """Find ping pong balls in an HSV frame; returns them best first."""
         self.mask = self.make_mask(hsv)
         self.rejected = []
         balls = []
@@ -334,6 +341,7 @@ class PingPongDetector:
         cv2.drawContours(region, [contour], -1, 255, -1)
 
         def fill(x, y, r):                       # share of the circle covered by the blob
+            """Share of the circle (x, y, r) covered by the blob."""
             d = disc_mask(region.shape, x, y, r)
             return (region[d > 0] > 0).mean() if d.any() else 0.0
 
@@ -423,6 +431,7 @@ class SoccerDetector:
     SOURCE_BONUS = {"outline": 0.10, "body": 0.05, "panels": 0.05, "cluster": 0.0}
 
     def __init__(self, settings):
+        """Soccer ball detector using the shared settings."""
         self.S = settings
         self.rejected = []
 
@@ -450,6 +459,7 @@ class SoccerDetector:
 
     # ---- proposals ----------------------------------------------------------
     def _outline_proposals(self, gray):
+        """Round outlines from Hough circles (the ball's edge against the background)."""
         h, w = gray.shape
         found = cv2.HoughCircles(cv2.GaussianBlur(gray, (7, 7), 1.5), cv2.HOUGH_GRADIENT_ALT,
                                  dp=1.5, minDist=max(15, min(h, w) // 10), param1=250,
@@ -473,6 +483,7 @@ class SoccerDetector:
         return out
 
     def _panel_proposals(self, gray, hsv, max_groups=6):
+        """Groups of dark panels close together: candidate balls when the outline is weak."""
         min_r, max_r = self.MIN_RADIUS, self.max_r
         h, w = gray.shape
         dark = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV,
@@ -519,6 +530,7 @@ class SoccerDetector:
         parent = list(range(len(blobs)))
 
         def root(i):
+            """Union-find: the group that panel i belongs to."""
             while parent[i] != i:
                 parent[i] = parent[parent[i]]
                 i = parent[i]
@@ -536,6 +548,7 @@ class SoccerDetector:
 
     # ---- verification -------------------------------------------------------
     def _check_all(self, cands, gray, hsv, orange_mask):
+        """Run the full check on every candidate; keep the ones that pass."""
         balls = []
         for x, y, r, source in cands:
             result = self._check(x, y, r, source, gray, hsv, orange_mask)
@@ -712,12 +725,14 @@ class StickyNoteDetector:
     PALE_HUE_EXTRA = 12       # ... and the hue drifts down by up to this much
 
     def __init__(self, settings):
+        """Sticky note detector using the shared settings."""
         self.S = settings
         self.mask = None
         self.rejected = []
 
     @staticmethod
     def _hue_range(hsv, lo, hi, sat_min, val_min):
+        """HSV threshold for a hue range; handles ranges that wrap round red (hue 179 -> 0)."""
         if lo <= hi:
             return cv2.inRange(hsv, (lo, sat_min, val_min), (hi, 255, 255))
         # range wraps round the end of the hue circle (reds)
@@ -744,6 +759,7 @@ class StickyNoteDetector:
         return cv2.morphologyEx(m, cv2.MORPH_CLOSE, k, iterations=2)
 
     def detect(self, hsv):
+        """Find pink sticky notes in an HSV frame; returns them best first."""
         self.mask = self.make_mask(hsv)
         self.rejected = []
         notes = []
@@ -816,9 +832,11 @@ class KalmanTrack:
     COAST_TAU_S = 0.12        # coasting velocity decays with this time constant
 
     def __init__(self):
+        """Empty track."""
         self.reset()
 
     def reset(self):
+        """Drop the Kalman filter and counters (object lost or switched)."""
         self.kf = None
         self.r = 0.0
         self.hits = self.missed = 0
@@ -828,13 +846,16 @@ class KalmanTrack:
 
     @property
     def xy(self):
+        """Filtered position (x, y) in processing pixels."""
         return float(self.kf.statePost[0, 0]), float(self.kf.statePost[1, 0])
 
     def predict_xy(self, dt):
+        """Position predicted dt seconds ahead from the filtered velocity."""
         s = self.kf.statePost[:, 0]
         return s[0] + s[2] * dt, s[1] + s[3] * dt
 
     def _start(self, ball, noise_px):
+        """Create the constant-velocity Kalman filter at the first detection."""
         self.kf = cv2.KalmanFilter(4, 2)
         self.kf.measurementMatrix = np.eye(2, 4, dtype=np.float32)
         self.kf.statePost = np.array([[ball.x], [ball.y], [0], [0]], np.float32)
@@ -912,6 +933,7 @@ class TwoBallTracker:
     FULL_SEARCH_EVERY = 10    # soccer: whole-frame search at least every N frames
 
     def __init__(self, mode=("pingpong", "soccer", "note")):
+        """Create the three detectors and their tracks; mode = which objects to look for."""
         self.S = Settings.load()
         self.pingpong = PingPongDetector(self.S)
         self.soccer = SoccerDetector(self.S)
@@ -928,6 +950,7 @@ class TwoBallTracker:
         self.hsv = self.gray = None
 
     def set_mode(self, mode):
+        """Switch the selected object(s) and reset their tracks."""
         self.mode = tuple(mode)
         self.boxes = {}
         for t in self.tracks.values():
@@ -935,10 +958,12 @@ class TwoBallTracker:
 
     @property
     def rejected(self):
+        """Rejected candidates of the selected detectors (for the debug view)."""
         return [r for label in self.mode for r in self.detectors[label].rejected]
 
     # ---- per frame ------------------------------------------------------------
     def process(self, frame, dt=1 / 30):
+        """Detect and track the selected objects in one frame; returns the state per object."""
         h, w = frame.shape[:2]
         self.scale = w / PROC_WIDTH if w > PROC_WIDTH else 1.0
         small = cv2.resize(frame, (round(w / self.scale), round(h / self.scale)),
@@ -1007,6 +1032,7 @@ class TwoBallTracker:
         return None
 
     def _update_track(self, label, ball, dt):
+        """Update one object's Kalman track with this frame's detection (or None)."""
         track = self.tracks[label]
         bounds = self.gray.shape[1], self.gray.shape[0]
         status = track.step(ball, dt, max(self.S.kalman_noise_px, 1),
@@ -1026,6 +1052,7 @@ class TwoBallTracker:
 
     # ---- masks: pixels of each tracked object (follow the smoothed position) --------
     def masks(self, frame):
+        """Pixel masks of the tracked objects, at full frame size."""
         h, w = frame.shape[:2]
         out = {}
         for label, st in self.state.items():
@@ -1051,6 +1078,7 @@ class TwoBallTracker:
         return out
 
     def combined_mask(self, frame):
+        """All tracked-object masks combined into one image."""
         m = np.zeros(frame.shape[:2], np.uint8)
         for part in self.masks(frame).values():
             m |= part
@@ -1058,6 +1086,7 @@ class TwoBallTracker:
 
     # ---- drawing ------------------------------------------------------------------
     def draw(self, frame, fps=None):
+        """Draw the detections, trails, frame centre and status panel on a copy of the frame."""
         out = frame.copy()
         h, w = out.shape[:2]
         th = max(1, round(w / 640))              # line thickness scales with resolution
@@ -1111,6 +1140,7 @@ class TwoBallTracker:
         cv2.putText(out, tag, org, cv2.FONT_HERSHEY_SIMPLEX, 0.5 * th, colour, th, cv2.LINE_AA)
 
     def _draw_rejected(self, out, th):
+        """Draw rejected candidates in red with the reason (debug view)."""
         s = self.scale
         for x, y, r, reason in self.rejected[:25]:
             cv2.circle(out, (int(x * s), int(y * s)), int(r * s), (0, 0, 255), th, cv2.LINE_AA)
@@ -1119,6 +1149,7 @@ class TwoBallTracker:
 
     @staticmethod
     def _status_line(label, st, centre):
+        """One status line: object, state, position, radius and error from the centre."""
         ex, ey = st["x"] - centre[0], st["y"] - centre[1]
         state = "PREDICTED" if st["missed"] >= 3 else "TRACKING"
         return (f"{NAMES[label]}: {state} ({st['x']:.0f},{st['y']:.0f}) r {st['r']:.0f}"
@@ -1126,6 +1157,7 @@ class TwoBallTracker:
 
     @staticmethod
     def _draw_panel(out, lines, th):
+        """Draw the status text on a semi-transparent dark panel."""
         h, w = out.shape[:2]
         shade = out.copy()
         cv2.rectangle(shade, (0, 0), (min(w, 660 * th), (22 * len(lines) + 10) * th), (0, 0, 0), -1)
@@ -1158,22 +1190,26 @@ class TwoBallTracker:
 
     # ---- tuning sliders (fractions shown in percent) ----------------------------------
     def _to_slider(self, key):
+        """Setting value as a slider position (floats are stored x100)."""
         v = getattr(self.S, key)
         return int(round(v * 100)) if isinstance(v, float) else v
 
     def open_tuning(self):
+        """Open the detection tuning window (key 'y')."""
         cv2.namedWindow(self.TUNE_WIN, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(self.TUNE_WIN, 420, 360)
         for key, top in SLIDERS.items():
             cv2.createTrackbar(key, self.TUNE_WIN, self._to_slider(key), top, lambda _v: None)
 
     def read_tuning(self):
+        """Copy the detection slider positions into the settings."""
         for key in SLIDERS:
             pos = cv2.getTrackbarPos(key, self.TUNE_WIN)
             if pos >= 0:
                 setattr(self.S, key, pos / 100 if isinstance(getattr(self.S, key), float) else pos)
 
     def _sync_sliders(self):
+        """Move the sliders to the current settings (after a click calibration)."""
         try:
             if cv2.getWindowProperty(self.TUNE_WIN, cv2.WND_PROP_VISIBLE) >= 1:
                 for key in SLIDERS:
@@ -1294,6 +1330,7 @@ def open_source(src, max_index=4, fallback=True):
 
 
 def run_image(app, path, save):
+    """Run the detectors on a single image, show and optionally save the result."""
     frame = cv2.imread(path)
     if frame is None:
         raise SystemExit(f"Could not read image: {path}")
@@ -1322,9 +1359,11 @@ class Recorder:
     """Key r: start / stop saving the raw camera frames to recordings/."""
 
     def __init__(self):
+        """No recording running."""
         self.writer = None
 
     def toggle(self, frame, fps):
+        """Start a new recording in recordings/, or stop the current one."""
         if self.writer is None:
             os.makedirs(os.path.join(HERE, "recordings"), exist_ok=True)
             path = os.path.join(HERE, "recordings", f"rec_{time.strftime('%Y%m%d_%H%M%S')}.mp4")
@@ -1336,16 +1375,19 @@ class Recorder:
             print("Recording stopped")
 
     def write(self, frame):
+        """Add a frame if a recording is running."""
         if self.writer is not None:
             self.writer.write(frame)
 
     def stop(self):
+        """Finish and close the recording."""
         if self.writer is not None:
             self.writer.release()
             self.writer = None
 
 
 def save_snapshot(app, frame, annotated):
+    """Save the raw frame, the annotated frame and the combined mask as PNG files (key 's')."""
     stamp = time.strftime("%Y%m%d_%H%M%S")
     for suffix, img in (("raw", frame), ("annotated", annotated), ("mask", app.combined_mask(frame))):
         cv2.imwrite(os.path.join(HERE, f"snap_{stamp}_{suffix}.png"), img)
@@ -1353,6 +1395,7 @@ def save_snapshot(app, frame, annotated):
 
 
 def run_stream(app, src):
+    """Live loop for a webcam or video: detect, track, draw and handle the keys."""
     cap = open_source(src)
     if not cap.isOpened():
         raise SystemExit(f"Could not open source: {src}")
@@ -1364,6 +1407,7 @@ def run_stream(app, src):
     print(__doc__.split("Usage")[0])
 
     def on_mouse(event, mx, my, *_):
+        """Left click: calibrate the selected object's colour at the clicked point."""
         if event == cv2.EVENT_LBUTTONDOWN:
             app.calibrate(mx / view["scale"], my / view["scale"])
 
@@ -1420,6 +1464,7 @@ def run_stream(app, src):
 
 
 def main():
+    """Parse the options and run on an image, a video or a webcam."""
     ap = argparse.ArgumentParser(description="Ping pong + soccer ball + sticky note tracker")
     ap.add_argument("--source", default="0", help="webcam index, video file or image")
     ap.add_argument("--mode", type=int, default=4, choices=[1, 2, 3, 4],

@@ -21,6 +21,7 @@ TILE_W = 320
 
 
 def main():
+    """Replay the video through one detector and print the raw detection and tracking rates."""
     ap = argparse.ArgumentParser(description="Offline detector test on a recording")
     ap.add_argument("video")
     ap.add_argument("--object", default="pingpong", choices=list(NAMES))

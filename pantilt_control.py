@@ -9,7 +9,7 @@ Coordinates
       world = cam + (ex / W) / kx ,   (ey / H) / ky
 
   kx, ky = how many frame-widths/heights the image shifts per command unit (signed, so
-  the sign also fixes the direction). Measured by rig_calibrate.py; the defaults come
+  the sign also fixes the direction). Measured by tools/stepcal.py; the defaults come
   from the firmware's travel (pan 170 deg, tilt 110 deg) and a ~60 x 36 deg webcam.
 
 Why the world frame: when the camera turns, a still ball moves in the image. A filter in
@@ -48,7 +48,8 @@ CONFIG_PATH = os.path.join(HERE, "rig_config.json")
 
 @dataclass
 class RigParams:
-    # geometry (signed: run rig_calibrate.py to measure, or flip with --invert-pan/tilt)
+    """Rig calibration and controller settings; loaded from and saved to rig_config.json."""
+    # geometry (signed: run tools/stepcal.py to measure, or flip with --invert-pan/tilt)
     kx: float = 1.42          # frame widths of image shift per pan command unit
     ky: float = 1.53          # frame heights of image shift per tilt command unit
     # controller
@@ -87,11 +88,13 @@ class RigParams:
     home_tilt: float = 0.0
 
     def save(self, path=CONFIG_PATH):
+        """Write the current settings to rig_config.json (key 'w' in the tracker)."""
         with open(path, "w") as f:
             json.dump(asdict(self), f, indent=2)
 
     @classmethod
     def load(cls, path=CONFIG_PATH):
+        """Load the settings, starting from the defaults; unknown keys in the file are ignored."""
         p = cls()
         if os.path.exists(path):
             with open(path) as f:
@@ -106,12 +109,14 @@ class ServoModel:
     """Where is the camera actually pointing? Simulates the servos from our own commands."""
 
     def __init__(self, p: RigParams):
+        """Start the servo model at rest at (0, 0)."""
         self.p = p
         self.t = 0.0
         self.pos = np.zeros(2)
         self.hist = [(0.0, 0.0, 0.0)]       # (t, pan, tilt) of the simulated position
 
     def step(self, cmd, dt):
+        """Advance the simulated servo position by dt towards the command (first-order lag + speed limit)."""
         self.t += dt
         step = (np.asarray(cmd) - self.pos) * (1 - np.exp(-dt / max(self.p.servo_tau, 1e-3)))
         lim = self.p.servo_speed * dt
@@ -129,6 +134,7 @@ class ServoModel:
         return np.array(self.hist[0][1:])
 
     def reset(self, cmd=(0.0, 0.0)):
+        """Put the simulated servos at a known position (start-up, centring)."""
         self.pos = np.asarray(cmd, float)
         self.hist = [(self.t, *self.pos)]
 
@@ -138,12 +144,14 @@ class WorldKalman:
     """Constant-velocity Kalman filter, state [x, y, vx, vy] in world command units."""
 
     def __init__(self, max_missed_s=0.3):
+        """World-frame Kalman filter; drops the track after max_missed_s seconds without a detection."""
         self.max_missed_s = max_missed_s
         self.gate_sigma = 6.0
         self.gate_frames = 2
         self.reset()
 
     def reset(self):
+        """Forget the current track (new target or object switched)."""
         self.x = None
         self.P = None
         self.missed_s = 0.0
@@ -151,6 +159,7 @@ class WorldKalman:
 
     @property
     def active(self):
+        """True while a track exists."""
         return self.x is not None
 
     def step(self, z, dt, meas_std, accel_std):
@@ -200,9 +209,11 @@ class WorldKalman:
         return "measured"
 
     def position(self):
+        """Filtered position (pan, tilt) in command units."""
         return self.x[:2].copy()
 
     def velocity(self):
+        """Filtered velocity (pan, tilt) in command units per second."""
         return self.x[2:].copy()
 
 
@@ -221,6 +232,7 @@ class PanTiltController:
     """
 
     def __init__(self, p: RigParams):
+        """Start the controller at the home position with empty PID state."""
         self.p = p
         self.cmd = np.array([p.home_pan, p.home_tilt], float)
         self.integ = np.zeros(2)
@@ -233,6 +245,7 @@ class PanTiltController:
         self.lost_s = 0.0
 
     def reset(self):
+        """Clear the integral, derivative and smoothing state (keeps the current command)."""
         self.integ[:] = 0
         self.prev_e = None
         self.prev_aim = None
@@ -241,9 +254,11 @@ class PanTiltController:
         self.hold = np.zeros(2, bool)
 
     def home(self):
+        """Home position as an array (pan, tilt)."""
         return np.array([self.p.home_pan, self.p.home_tilt], float)
 
     def centre(self):
+        """Send the command back to home and clear the controller state (key 'c')."""
         self.cmd[:] = self.home()
         self.reset()
 
@@ -321,6 +336,7 @@ class Pointing:
     """Glue: detection (pixels) -> world -> Kalman -> controller -> command."""
 
     def __init__(self, p: RigParams):
+        """Build the full pointing chain: servo model, world Kalman filter and controller."""
         self.p = p
         self.servo = ServoModel(p)
         self.servo.reset((p.home_pan, p.home_tilt))
@@ -331,10 +347,12 @@ class Pointing:
         self.last_aim = None
 
     def to_world(self, px, py, w, h, cam):
+        """Pixel position -> world position (command units), given where the camera pointed (cam)."""
         return np.array([cam[0] + ((px - w / 2) / w) / self.p.kx,
                          cam[1] + ((py - h / 2) / h) / self.p.ky])
 
     def to_image(self, world, w, h, cam):
+        """World position -> pixel position in the current view (inverse of to_world)."""
         return ((world[0] - cam[0]) * self.p.kx * w + w / 2,
                 (world[1] - cam[1]) * self.p.ky * h + h / 2)
 
@@ -383,9 +401,11 @@ class Pointing:
         return out
 
     def reset_target(self):
+        """Start a fresh track, e.g. when the selected object changes."""
         self.kf.reset()
         self.ctrl.reset()
 
     def centre(self):
+        """Return the rig to home and forget the track."""
         self.ctrl.centre()
         self.kf.reset()

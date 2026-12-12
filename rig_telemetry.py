@@ -27,7 +27,9 @@ FIELDS = ["t", "dt", "fps", "mode", "status", "meas_x", "meas_y", "err_x_px", "e
 
 
 class RunLogger:
+    """Writes one CSV row per frame, then a summary JSON and a plot when the run ends."""
     def __init__(self, tag="run", meta=None):
+        """Create rig_logs/<tag>_<time>.csv; meta is copied into the summary."""
         os.makedirs(LOG_DIR, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         self.base = os.path.join(LOG_DIR, f"{tag}_{stamp}")
@@ -39,6 +41,7 @@ class RunLogger:
         self.t = 0.0
 
     def log(self, **row):
+        """Append one frame's values (missing fields are left empty); t is accumulated from dt."""
         self.t += row.get("dt", 0.0)
         row["t"] = round(self.t, 4)
         for k, v in row.items():
@@ -47,6 +50,7 @@ class RunLogger:
         self._w.writerow({k: row.get(k, "") for k in FIELDS})
 
     def close(self, link_stats=None):
+        """Close the CSV and write the summary JSON and plot; returns the summary."""
         self._f.close()
         summary = summarise(self.csv_path, self.meta, link_stats)
         with open(self.base + "_summary.json", "w") as f:
@@ -60,10 +64,12 @@ class RunLogger:
 
 
 def _load(csv_path):
+    """Read a run CSV; returns the rows and a helper that gives one column as a float array."""
     with open(csv_path) as f:
         rows = list(csv.DictReader(f))
 
     def col(name):
+        """One CSV column as floats (empty cells become NaN)."""
         return np.array([float(r[name]) if r[name] not in ("", "None") else np.nan for r in rows])
     return rows, col
 
@@ -95,6 +101,7 @@ def smoothness(t, pan, tilt):
 
 
 def summarise(csv_path, meta=None, link_stats=None):
+    """Compute the run summary: centring error statistics, FPS, detection rate, smoothness, link quality."""
     rows, col = _load(csv_path)
     n = len(rows)
     out = dict(meta or {})
@@ -133,6 +140,7 @@ def summarise(csv_path, meta=None, link_stats=None):
 
 
 def plot_log(csv_path, png_path):
+    """Save a PNG with the centring error and the pan/tilt commands over time."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -162,15 +170,18 @@ class StripChart:
     """Rolling chart: pan (orange), tilt (cyan), centring error (white, 0..0.5 of frame)."""
 
     def __init__(self, w=260, h=110, n=150):
+        """Rolling buffers of the last n samples for a w x h chart."""
         self.w, self.h = w, h
         self.pan, self.tilt, self.err = (deque(maxlen=n) for _ in range(3))
 
     def add(self, pan, tilt, err):
+        """Add one sample; the error is scaled from 0..0.5 of the frame to the chart's -1..1 range."""
         self.pan.append(pan)
         self.tilt.append(tilt)
         self.err.append(np.nan if err is None else min(err, 0.5) * 4 - 1)  # 0..0.5 -> -1..1
 
     def render(self):
+        """Draw the chart: pan (orange), tilt (blue) and error (white) on a dark background."""
         img = np.full((self.h, self.w, 3), 25, np.uint8)
         cv2.line(img, (0, self.h // 2), (self.w, self.h // 2), (70, 70, 70), 1)
         n = self.pan.maxlen

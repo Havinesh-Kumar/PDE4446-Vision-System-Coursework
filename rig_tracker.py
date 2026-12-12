@@ -70,6 +70,7 @@ SLIDERS = {
 
 
 def open_rig_sliders(p, skip):
+    """Open the 'Rig tuning' window with one slider per controller setting (key 't')."""
     cv2.namedWindow(RIG_WIN, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(RIG_WIN, 430, 520)
     for name, (attr, k, mx) in SLIDERS.items():
@@ -78,6 +79,7 @@ def open_rig_sliders(p, skip):
 
 
 def read_rig_sliders(p, skip):
+    """Copy the slider positions into the settings each frame (with a small floor so nothing is 0)."""
     for name, (attr, k, _mx) in SLIDERS.items():
         if attr in skip:
             continue
@@ -125,6 +127,7 @@ def tracked_mask_view(det, state, view, targets):
 
 
 def mode_name(mode):
+    """Readable name of the selected object(s), e.g. 'ping pong ball'."""
     return " + ".join(NAMES[k] for k in mode)
 
 
@@ -147,6 +150,7 @@ def target_point(state, det, mode):
 
 
 def draw_rig_overlay(img, info, chart, link, p):
+    """Draw the rig part of the overlay: deadband box, aim point, commands, link status and chart."""
     h, w = img.shape[:2]
     th = max(1, int(round(w / 640)))
     cx, cy = w // 2, h // 2
@@ -195,6 +199,7 @@ def draw_rig_overlay(img, info, chart, link, p):
 
 
 def main():
+    """Parse the options, open the camera and rig, then run the capture-detect-control-send loop."""
     ap = argparse.ArgumentParser(description="Pan-tilt tracker (ping pong ball, soccer, sticky note)")
     ap.add_argument("--source", default="rig",
                     help="rig (find the Logitech C270 automatically), webcam index or video file")
