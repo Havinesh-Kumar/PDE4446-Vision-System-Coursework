@@ -33,13 +33,13 @@ Runs 2, 6, 8, 9 and 15 were short start-up checks (under 8 s) and are left out.
 
 ## Final session (run 21), per object
 
-Measured only while each object was selected and being shown:
+Measured while each object was selected:
 
 | Object | Detected | Median centring error |
 |---|---|---|
-| Ping pong ball | 99% of frames | 0.14 of frame |
-| Soccer ball | 84% of frames | 0.15 of frame |
-| Pink sticky note | 90% of frames | 0.13 of frame |
+| Ping pong ball | 65% of frames (99% during the demo clip) | 0.14 of frame |
+| Soccer ball | 84% of frames (93% during the demo clip) | 0.15 of frame |
+| Pink sticky note | 90% of frames (97% during the demo clip) | 0.13 of frame |
 
 Serial link: 100% of commands acknowledged, about 4 ms round trip.
 

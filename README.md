@@ -3,9 +3,9 @@
 A pan-tilt camera rig that finds an object in its camera view and turns to keep it centred.
 It tracks three objects:
 
-1. an **orange ping pong ball**
-2. a **mini soccer ball** (black and white panels)
-3. a **pink square sticky note** (the non-spherical object)
+1. **Object A**: an orange ping pong ball
+2. **Object B**: a mini soccer stress ball (black and white panels)
+3. **Object C**: a pink square sticky note (the non-spherical object of my choice)
 
 Everything runs in real time (about 24 FPS) on a laptop CPU, using Python, OpenCV and NumPy.
 
@@ -28,6 +28,7 @@ The video covers the overview of the solution, the methods used for each object,
 - [How to run](#how-to-run)
 - [Controls](#controls)
 - [How I approached it](#how-i-approached-it)
+- [How the system works](#how-the-system-works)
 - [Techniques used and why](#techniques-used-and-why)
 - [Tracking and rig control](#tracking-and-rig-control)
 - [Effect of lighting conditions](#effect-of-lighting-conditions)
@@ -83,7 +84,7 @@ Logitech C270 (on the rig) --> Laptop (Python + OpenCV) --> USB serial --> Ardui
 | `rig_telemetry.py` | Per-run logs, summary metrics and plots |
 | `rig_config.json` | Controller and rig calibration (gains, delays, home position) |
 | `ball_settings.json` | Colour and shape thresholds for the detectors |
-| `tools/` | Test tools: rig step-response test, offline detector replay on recordings |
+| `tools/` | Test tools: rig step-response test, offline detector replay and Kalman filter check on recordings |
 | `docs/results/` | Test results: run table, step response, plots |
 | `prototypes/` | The first single-file prototype |
 
@@ -173,6 +174,21 @@ Every run saves a log, a summary and a plot to `rig_logs/`.
 4. **Test on real footage.** I recorded the rig camera and replayed the clips through the detectors (`tools/replay_eval.py`), so changes could be compared on the same frames.
 5. **Measure the rig.** I stepped the servos and measured how the image moved (`tools/stepcal.py`). This gave the real delay and speed of the rig, which I used to tune the controller.
 
+## How the system works
+
+```mermaid
+flowchart LR
+    A[Camera] --> B[Find the object] --> C[Kalman filter] --> D[PID controller] --> E[Arduino] --> F[Servos]
+```
+
+1. **Camera**: the rig camera gives about 25 frames per second.
+2. **Find the object**: the detector for the selected object finds its position in the frame (`two_ball_tracker.py`).
+3. **Kalman filter**: smooths the position and predicts it when a frame is missed (`two_ball_tracker.py`, `pantilt_control.py`).
+4. **PID controller**: turns the distance from the frame centre into pan and tilt commands between -1 and 1 (`pantilt_control.py`).
+5. **Arduino**: the commands are sent over USB serial and the servos move the camera (`pantilt_link.py`).
+
+The screen shows each step: the detection, the frame centre, the commands sent and the link status. Every frame is also written to a log (`rig_telemetry.py`).
+
 ## Techniques used and why
 
 ### Pre-processing (all objects)
@@ -236,9 +252,24 @@ Erosion and dilation are not used on their own: they are applied in pairs (openi
 - **Kalman filter (world frame)**: the object's position is tracked relative to the rig, so the rig's own movement is not mistaken for object movement.
 - **Lead**: the rig aims slightly ahead of the object to make up for the ~0.16 s delay of the camera and servos.
 - **PID + feed-forward**: turns the error from the image centre into pan and tilt commands, with limits on speed and acceleration for smooth movement.
-- **Serial link**: commands are sent at about 30 per second, and each one waits for the Arduino's `OK`.
+- **Serial link** (`pantilt_link.py`):
+  - every command is limited to the range -1 to 1
+  - commands are sent at a steady 30 per second, always the newest one, so the Arduino is never flooded
+  - each command waits for the Arduino's `OK` reply; missing replies are counted and shown on screen
+  - if the object is lost, the rig holds still instead of moving
+  - if the USB cable is unplugged, the program keeps running and reconnects
 
 The controller was tuned from the measured step response. Using the real delay instead of the first guess reduced the median centring error from 0.21 to 0.07 of the frame (see [results](docs/results/README.md)).
+
+**Effect of the Kalman filter**, measured by replaying the recorded final session (`tools/kalman_eval.py`):
+
+| Object | Missed frames filled in by the prediction | Less shaky position |
+|---|---|---|
+| Ping pong ball | 61 | 30% |
+| Soccer ball | 66 | 19% |
+| Pink sticky note | 101 | 13% |
+
+The `k` key switches the Kalman filter off and on while the program runs, to see the difference.
 
 ## Effect of lighting conditions
 
@@ -258,15 +289,17 @@ Lighting was the biggest cause of detection problems. These are the effects I sa
 
 ## Results
 
-From the final recorded session on the real rig (about 24 FPS):
+From the final recorded session on the real rig, while each object was selected:
 
-| Object | Detected | Median centring error |
-|---|---|---|
-| Ping pong ball | 99% of frames | 0.14 of frame |
-| Soccer ball | 84% of frames | 0.15 of frame |
-| Pink sticky note | 90% of frames | 0.13 of frame |
+| Object | Detected | Median centring error | FPS |
+|---|---|---|---|
+| Ping pong ball | 65% of frames (99% during the demo clip) | 0.14 of frame | 25 |
+| Soccer ball | 84% of frames (93% during the demo clip) | 0.15 of frame | 24 |
+| Pink sticky note | 90% of frames (97% during the demo clip) | 0.13 of frame | 25 |
 
-Serial link: 100% of commands acknowledged, about 4 ms round trip.
+Serial link: 20,030 commands sent, 100% acknowledged with `OK`, about 4 ms round trip.
+
+**How these were measured:** every run writes a log with one row per frame (`rig_logs/`). The centring error is the distance of the detected object from the frame centre, as a fraction of the frame (0 = perfectly centred). FPS is the speed of the whole loop. The detection rate is lower for the whole section than for the demo clip because it includes the time when the object was being brought into view.
 
 The full test log (16 test runs), the step-response measurements and plots are in **[docs/results](docs/results/README.md)**.
 
