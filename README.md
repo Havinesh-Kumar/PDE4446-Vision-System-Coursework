@@ -18,6 +18,9 @@ Everything runs in real time (about 24 FPS) on a laptop CPU, using Python, OpenC
 - [Installation](#installation)
 - [How to run](#how-to-run)
 - [Controls](#controls)
+- [How I approached it](#how-i-approached-it)
+- [Techniques used and why](#techniques-used-and-why)
+- [Tracking and rig control](#tracking-and-rig-control)
 
 ---
 
@@ -125,3 +128,81 @@ python two_ball_tracker.py --source rig
 | `q` / `Esc` | Quit |
 
 Every run saves a log, a summary and a plot to `rig_logs/`.
+
+---
+
+## How I approached it
+
+1. **Prototype first.** I started with a single script that detected the objects on a webcam (`prototypes/`). Once detection worked, I split it into separate parts for detection, tracking, control and the serial link, so each part could be tested on its own.
+2. **One cue per object.** Each object looks different, so each gets the method that suits it best: colour for the ping pong ball, shape and panel pattern for the soccer ball, colour plus rectangle shape for the sticky note.
+3. **Test without the rig first.** The virtual rig simulates the pan-tilt by moving a crop window over the webcam image. This let me test the whole control loop before using the hardware.
+4. **Test on real footage.** I recorded the rig camera and replayed the clips through the detectors (`tools/replay_eval.py`), so changes could be compared on the same frames.
+5. **Measure the rig.** I stepped the servos and measured how the image moved (`tools/stepcal.py`). This gave the real delay and speed of the rig, which I used to tune the controller.
+
+## Techniques used and why
+
+### Pre-processing (all objects)
+
+| Step | What it does | Why |
+|---|---|---|
+| Resize to 640 px wide | Smaller image for processing | Keeps the frame rate high |
+| Gaussian blur (5x5) | Smooths sensor noise | Fewer false single pixels in the colour masks |
+| HSV colour space | Separates colour (hue) from brightness (value) | Hue stays stable when the light gets brighter or darker, unlike RGB |
+
+### Morphological operations
+
+| Operation | What it does | Why it is used |
+|---|---|---|
+| **Opening** (erosion then dilation) | Removes small specks | Gets rid of isolated false-colour pixels in the background |
+| **Closing** (dilation then erosion) | Fills small holes and gaps | Fills the hole left by the shiny highlight on the ball and gaps from fingers on the note |
+| **Elliptical 5x5 kernel** | Round structuring element | Keeps round edges round (a square kernel makes corners on a circle) |
+| **Largest contour, filled** | Keeps only the main object region | Gives a solid, clean mask of the tracked object |
+
+Erosion and dilation are not used on their own: they are applied in pairs (opening and closing), which keeps the object at its original size.
+
+### Object 1: ping pong ball (colour segmentation)
+
+1. **HSV threshold** for orange (hue 13-30). The range was measured on the rig camera and can be recalibrated by clicking the ball.
+2. **Opening, then closing (x2)** to clean the mask.
+3. **Contours → circle** with `minEnclosingCircle`. If a finger breaks the outline, the circle is refitted with **RANSAC**, which ignores points that do not lie on the circle.
+4. **Checks**: how much of the circle is filled, circularity, no orange around it, and a clear round edge.
+5. **Otsu thresholding on saturation** splits the ball from the hand when they merge into one blob: the ball is much more saturated than skin.
+
+**Why:** nothing else in the scene is this orange, so colour is the fastest and most reliable cue. The shape checks catch the cases where colour alone fails.
+
+### Object 2: soccer ball (shape and panel pattern)
+
+1. **Candidates** from `HoughCircles` (round outlines) and from round blobs of white, grey and black pixels (cleaned with opening x2 and closing x3).
+2. **Otsu thresholding** on each candidate splits it into light and dark panels. This adapts to the lighting, because the threshold is computed for each candidate.
+3. **Panel check**: the dark patches must be convex pentagons (`convexHull`, `approxPolyDP`). Hair, faces and shirt prints give ragged shapes and are rejected.
+4. **Canny edges** snap the circle to the ball's real outline before a final check.
+
+**Why:** the ball is black and white, the same as walls, shirts and hair, so colour cannot separate it. Its round outline and pentagon pattern are what make it unique.
+
+### Object 3: pink sticky note (colour and rectangle shape)
+
+1. **HSV threshold** for pink, plus washed-out pink that touches it (for brightly lit notes).
+2. **Opening, then closing (x2)**.
+3. **Contours → `minAreaRect`**: the smallest rotated rectangle, so the outline turns with the note.
+4. **Checks**: the blob fills its rectangle, the sides are nearly equal, it is convex, and it has about four corners.
+
+**Why:** pink is easy to find, but other things can be pink too. The note's flat square shape rules out pink balls, clothing and skin.
+
+### Techniques considered but not used
+
+| Technique | Why not |
+|---|---|
+| ORB features | The balls are small, smooth and repetitive, so they give few distinctive keypoints |
+| Haar cascades | Need thousands of labelled training images and only give a box, not a mask |
+| Deep learning (e.g. YOLO) | One generic "sports ball" class for both balls, slower on a CPU, and harder to explain and tune |
+
+## Tracking and rig control
+
+- **Kalman filter (image)**: state `x, y, vx, vy`. It smooths the jitter in the detections and predicts the position through short misses (for example motion blur). An object is only tracked after **3 detections in a row**, so a single false detection never moves the rig.
+- **Kalman filter (world frame)**: the object's position is tracked relative to the rig, so the rig's own movement is not mistaken for object movement.
+- **Lead**: the rig aims slightly ahead of the object to make up for the ~0.16 s delay of the camera and servos.
+- **PID + feed-forward**: turns the error from the image centre into pan and tilt commands, with limits on speed and acceleration for smooth movement.
+- **Serial link**: commands are sent at about 30 per second, and each one waits for the Arduino's `OK`.
+
+The controller was tuned from the measured step response. Using the real delay instead of the first guess reduced the median centring error from 0.21 to 0.07 of the frame (see [results](docs/results/README.md)).
+
