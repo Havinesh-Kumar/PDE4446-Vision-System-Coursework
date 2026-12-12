@@ -17,6 +17,10 @@ Everything runs in real time (about 24 FPS) on a laptop CPU, using Python, OpenC
 
 The video covers the overview of the solution, the methods used for each object, and the system running on the pan-tilt rig.
 
+## GitHub repository link
+
+
+
 ---
 
 ## Contents
